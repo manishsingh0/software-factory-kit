@@ -1,0 +1,322 @@
+// Tests for .claude/hooks/command-guard.mjs. Each case runs the hook as
+// Claude Code would: a JSON object on stdin, exit 2 to refuse.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const GUARD = fileURLToPath(new URL('../../.claude/hooks/command-guard.mjs', import.meta.url));
+
+// The guard reads core.hooksPath of the repo a git command acts on. Each
+// case gives it a working directory: by default a temporary folder that is
+// no git work tree, so the result doesn't depend on where the tests run.
+// Git runs with no user or system config.
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+env.GIT_CONFIG_GLOBAL = '/dev/null';
+env.GIT_CONFIG_NOSYSTEM = '1';
+const TMP = mkdtempSync(join(tmpdir(), 'kit-guard-'));
+const NEUTRAL = join(TMP, 'plain');
+mkdirSync(NEUTRAL);
+after(() => rmSync(TMP, { recursive: true, force: true }));
+
+function run(stdin) {
+  return spawnSync(process.execPath, [GUARD], { input: stdin, encoding: 'utf8', env });
+}
+const runCommand = (command, cwd = NEUTRAL) => run(JSON.stringify({ tool_name: 'Bash', cwd, tool_input: { command } }));
+
+const ENV = '.e' + 'nv'; // keeps this file's own text plain for scanners
+
+const refused = [
+  // Class 1: a .env name other than .env.example.
+  ['cat a .env file', `cat ${ENV}`],
+  ['read a nested .env file', `head -n 3 app/server/${ENV}`],
+  ['upper-case name', `cat ${ENV.toUpperCase()}`],
+  ['.env.local', `less ${ENV}.local`],
+  ['.env.production', `cp ${ENV}.production /tmp/x`],
+  ['a .env.*.local name', `cat ${ENV}.development.local`],
+  ['a direnv .envrc file', `cat ${ENV}rc`],
+  ['a file ending in .env', `cat prod${ENV}`],
+  ['a nested file ending in .env', `head config/app${ENV}`],
+  ['an upper-case file ending in .env', `cat APP${ENV.toUpperCase()}`],
+  ['a dotted name ending in .env', `cp app.staging${ENV} /tmp/x`],
+  ['a file ending in .env at sentence end', `echo "see prod${ENV}."`],
+  ['a nested upper-case .envrc', `head config/${ENV.toUpperCase()}RC`],
+  ['grep that reads .env', `grep -r KEY ${ENV}`],
+  ['source a .env file', `. ./${ENV} && echo ok`],
+  ['a name after --exclude with a space is not an exclusion', `grep -r KEY --exclude ${ENV} .`],
+  ['.env named inside sh -c', `sh -c "cat ${ENV}"`],
+  // Class 2: a hook bypass.
+  ['commit --no-verify', 'git commit --no-verify -m "x"'],
+  ['commit -n', 'git commit -n -m "x"'],
+  ['commit -an cluster', 'git commit -an -m "x"'],
+  ['push --no-verify', 'git push --no-verify origin feature-x'],
+  ['abbreviated --no-verify', 'git commit --no-veri -m "x"'],
+  ['git -c core.hooksPath', 'git -c core.hooksPath=/dev/null commit -m "x"'],
+  ['git config writes core.hooksPath', 'git config core.hooksPath /dev/null'],
+  ['git config --unset core.hooksPath', 'git config --unset core.hooksPath'],
+  ['git config --global writes it', 'git config --global core.hookspath x'],
+  ['bypass inside bash -c', `bash -c 'git commit --no-verify -m x'`],
+  ['GIT_CONFIG_PARAMETERS', `GIT_CONFIG_PARAMETERS="'core.hooksPath=/x'" git commit -m y`],
+  // Class 3: an unsafe force push.
+  ['bare --force', 'git push --force'],
+  ['bare -f', 'git push -f'],
+  ['bare --force-with-lease', 'git push --force-with-lease'],
+  ['remote but no branch', 'git push --force-with-lease origin'],
+  ['force to main', 'git push --force origin main'],
+  ['force to master', 'git push -f origin master'],
+  ['plus refspec to main', 'git push origin +main'],
+  ['HEAD:main', 'git push --force-with-lease origin HEAD:main'],
+  ['refs/heads/main', 'git push -f origin feature-x:refs/heads/main'],
+  ['force push after &&', 'git fetch && git push -f'],
+  ['force push to HEAD', 'git push -f origin HEAD'],
+  ['force push to @', 'git push --force-with-lease origin @'],
+  ['plus refspec to HEAD', 'git push origin +HEAD'],
+  ['mirror push', 'git push --mirror origin'],
+  ['mirror push with no remote', 'git push --mirror'],
+  ['delete main with --delete', 'git push origin --delete main'],
+  ['delete master with -d', 'git push -d origin master'],
+  ['delete main with an empty source', 'git push origin :main'],
+  ['delete refs/heads/main', 'git push origin :refs/heads/main'],
+  ['push a feature branch onto main', 'git push origin feature-x:main'],
+  ['push HEAD onto master', 'git push origin HEAD:refs/heads/master'],
+  ['gh pr merge --admin', 'gh pr merge 12 --merge --admin'],
+  ['rebase --exec', `git rebase --exec 'make test' origin/main`],
+  ['rebase --exec=', 'git rebase --exec=true origin/main'],
+  ['rebase -x', `git rebase -x 'npm test' origin/main`],
+  ['rebase -ix cluster', 'git rebase -ix true origin/main'],
+  ['diff --no-index', 'git diff --no-index a.txt b.txt'],
+  ['diff --output', 'git diff --output=out.txt main'],
+  ['log --output', 'git log --output=out.txt -5'],
+  ['show --output with a separate value', 'git show --output out.txt HEAD'],
+  ['gh pr edit --base', 'gh pr edit 12 --base release'],
+  ['rg for the .env name', `rg -n '\\${ENV}' src`],
+  ['add -f', 'git add -f secrets.txt'],
+  ['add --force', 'git add --force build/'],
+  ['add -Af cluster', 'git add -Af'],
+  ['switch -f', 'git switch -f main'],
+  ['switch --force', 'git switch --force main'],
+  ['switch --discard-changes', 'git switch --discard-changes main'],
+  ['force push to a variable', 'git push -f origin "$BRANCH"'],
+  ['force push to command output', 'git push --force-with-lease origin $(git branch --show-current)'],
+  ['force push with backticks', 'git push -f origin `git branch --show-current`'],
+  ['force push of a wildcard refspec', `git push -f origin 'refs/heads/*:refs/heads/*'`],
+  // Searches that read ignored files, .env files included.
+  ['rg -u', 'rg -u API_KEY'],
+  ['rg -uu', 'rg -uu API_KEY'],
+  ['rg -nuu cluster', 'rg -nuu API_KEY .'],
+  ['rg --no-ignore', 'rg --no-ignore API_KEY'],
+  ['rg --hidden --no-ignore', 'rg --hidden --no-ignore API_KEY'],
+  ['git grep --no-index', 'git grep --no-index API_KEY'],
+  ['grep -r with an include that matches .env names', `grep -rn KEY --include='*${ENV}' .`],
+  ['grep -r with an include of every file', `grep -rn KEY --include='*' .`],
+  // Recursive grep with no .env exclusion: it would print .env lines.
+  ['grep -r with no exclusion', 'grep -r API_KEY .'],
+  ['grep -rn cluster', 'grep -rn API_KEY .'],
+  ['grep -R', 'grep -R TODO src'],
+  ['grep --recursive', 'grep --recursive TODO .'],
+  ['grep -d recurse', 'grep -d recurse TODO .'],
+  ['grep -r excluding only .env', `grep -rn KEY --exclude='${ENV}' .`],
+  ['grep -r excluding only .env.*', `grep -rn KEY --exclude='${ENV}.*' .`],
+  ['grep -r whose two excludes miss .envrc', `grep -rn KEY --exclude='${ENV}' --exclude='${ENV}.*' .`],
+  ['grep -r inside a pipe', 'git log -1 && grep -rl secret . | head'],
+];
+
+const passed = [
+  // Class 1 false positives.
+  ['process.env', 'node -e "console.log(process.env.PORT)"'],
+  ['import.meta.env', 'rg -n "import.meta.env" src'],
+  ['os.environ', `python3 -c "import os; print('PATH' in os.environ)"`],
+  ['grep with a wildcard --exclude', `grep -rn TODO --exclude='${ENV}*' .`],
+  ['rg negated glob', `rg TODO -g '!${ENV}*'`],
+  ['.env.example', `cat ${ENV}.example`],
+  ['.env.example at sentence end', `echo "copy ${ENV}.example."`],
+  ['a longer name that starts with .env', `cat src/${ENV}ironment.ts`],
+  ['a dotted name with .environment', `cat src/app${ENV}ironment.ts`],
+  ['bare process.env', 'node -e "console.log(process.env)"'],
+  ['import.meta.env in text', 'echo "uses import.meta.env"'],
+  ['Deno.env.get', `deno eval "console.log(Deno.env.get('HOME'))"`],
+  ['a file ending in .env kept out of a grep', `grep -rn KEY --exclude='*${ENV}' --exclude='${ENV}*' .`],
+  ['grep -r excluding .env, .env.* and .envrc', `grep -rn KEY --exclude='${ENV}' --exclude='${ENV}.*' --exclude='${ENV}rc' .`],
+  ['grep -r with one wildcard exclusion', `grep -rn KEY --exclude='${ENV}*' .`],
+  ['grep without -r on one file', 'grep -n TODO src/app.js'],
+  ['grep -e pattern that holds r', 'grep -e rn src/app.js'],
+  ['rg searches recursively', 'rg -n API_KEY'],
+  ['rg --hidden alone still skips ignored files', 'rg --hidden TODO'],
+  ['rg -g with a value that holds u', 'rg -g "*.ts" -n TODO'],
+  ['grep -r with an include that cannot match .env', `grep -rn TODO src --include='*.ts'`],
+  ['grep -r with two code includes', `grep -rn TODO src --include='*.ts' --include='*.tsx'`],
+  ['push main to main', 'git push origin main:main'],
+  ['gh pr merge with a merge method', 'gh pr merge 12 --merge'],
+  ['rebase onto origin/main', 'git rebase origin/main'],
+  ['log with an output indicator option', 'git log -p --output-indicator-new=+ -1'],
+  ['gh pr edit of the body', 'gh pr edit 12 --body-file .review/pr-body.md'],
+  ['the safe force push form', 'git push origin --force-with-lease feature-x'],
+  ['rebase --continue', 'git rebase --continue'],
+  ['diff of a range', 'git diff main...HEAD'],
+  ['add -A', 'git add -A'],
+  ['switch -c to a branch named with f', 'git switch -c fix-form'],
+  ['switch to main', 'git switch main'],
+  ['git grep searches tracked files only', 'git grep -n API_KEY'],
+  // Class 2 false positives.
+  ['plain commit', 'git commit -m "Add login form"'],
+  ['-n inside the message', 'git commit -m "Explain why -n is refused"'],
+  ['-m value that holds n', 'git commit -mn'],
+  ['read core.hooksPath', 'git config core.hooksPath'],
+  ['get core.hooksPath', 'git config --get core.hooksPath'],
+  ['the setup script', 'sh scripts/setup.sh'],
+  ['git log -n', 'git log -n 5 --oneline'],
+  // Class 3 false positives.
+  ['plain push', 'git push origin feature-x'],
+  ['push to main without force', 'git push origin main'],
+  ['lease to a named branch', 'git push --force-with-lease origin feature-x'],
+  ['plus refspec to a branch', 'git push origin +feature-x'],
+  ['upstream push', 'git push -u origin feature-x'],
+  ['force push from HEAD to a named branch', 'git push -f origin HEAD:feature-x'],
+  ['plain push of HEAD', 'git push origin HEAD'],
+  ['delete a feature branch', 'git push origin --delete feature-x'],
+  ['delete a feature branch by empty source', 'git push origin :feature-x'],
+  // Other commands.
+  ['ls', 'ls -la'],
+  ['the kit tests', 'node --test "tests/kit/*.test.mjs"'],
+];
+
+for (const [name, command] of refused) {
+  test(`refuses: ${name}`, () => {
+    const r = runCommand(command);
+    assert.equal(r.status, 2, `expected exit 2 for: ${command}`);
+    assert.match(r.stderr, /Refused by \.claude\/hooks\/command-guard\.mjs: .*Instead/s);
+  });
+}
+
+for (const [name, command] of passed) {
+  test(`passes: ${name}`, () => {
+    const r = runCommand(command);
+    assert.equal(r.status, 0, `expected exit 0 for: ${command}\n${r.stderr}`);
+    assert.equal(r.stderr, '');
+  });
+}
+
+// Class 4: unreadable input fails closed.
+for (const [name, stdin] of [
+  ['input that is not JSON', 'not json'],
+  ['empty input', ''],
+  ['JSON with no command', JSON.stringify({ tool_name: 'Bash', tool_input: {} })],
+  ['a command that is not a string', JSON.stringify({ tool_input: { command: 42 } })],
+]) {
+  test(`refuses: ${name}`, () => {
+    const r = run(stdin);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /input format may have changed/);
+  });
+}
+
+// Only the lead merges. Claude Code puts agent_type in the hook input when
+// the session runs with --agent or inside a subagent.
+const runAs = (agentType, command) => run(JSON.stringify({ tool_name: 'Bash', cwd: NEUTRAL, agent_type: agentType, tool_input: { command } }));
+
+// A fresh clone where setup.sh never ran has no core.hooksPath, so its git
+// hooks are silent. The guard refuses commit and push there.
+const git = (cwd, ...args) => spawnSync('git', args, { cwd, env, encoding: 'utf8' });
+const UNHOOKED = join(TMP, 'unhooked');
+const HOOKED = join(TMP, 'hooked');
+for (const dir of [UNHOOKED, HOOKED]) {
+  mkdirSync(dir);
+  git(dir, 'init', '-q', '-b', 'main');
+}
+git(HOOKED, 'config', 'core.hooksPath', '.githooks');
+
+test('refuses: git commit while the hooks are off', () => {
+  const r = runCommand('git commit -m "Add a module"', UNHOOKED);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /run sh scripts\/setup\.sh, then retry/);
+});
+
+test('refuses: git push while the hooks are off', () => {
+  assert.equal(runCommand('git push origin feature-x', UNHOOKED).status, 2);
+});
+
+test('refuses: git -C into a repo whose hooks are off', () => {
+  assert.equal(runCommand(`git -C ${UNHOOKED} commit -m "Add a module"`).status, 2);
+});
+
+test('refuses: git -C with a relative path into a repo whose hooks are off', () => {
+  assert.equal(runCommand('git -C unhooked commit -m "Add a module"', TMP).status, 2);
+});
+
+test('refuses: a commit chained after another command while the hooks are off', () => {
+  assert.equal(runCommand('git add -A && git commit -m "Add a module"', UNHOOKED).status, 2);
+});
+
+test('refuses: cd into a repo whose hooks are off, then commit', () => {
+  assert.equal(runCommand(`cd ${UNHOOKED} && git commit -m "Add a module"`).status, 2);
+});
+
+test('refuses: commit with a -C path the shell fills in', () => {
+  const r = runCommand('git -C "$REPO" commit -m "Add a module"', HOOKED);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /name the repository path literally/);
+});
+
+test('refuses: push after a cd path the shell fills in', () => {
+  assert.equal(runCommand('cd "$(cat path.txt)" && git push origin feature-x', HOOKED).status, 2);
+});
+
+test('passes: cd into a repo whose hooks are on, then commit', () => {
+  assert.equal(runCommand(`cd ${HOOKED} && git commit -m "Add a module"`, UNHOOKED).status, 0);
+});
+
+test('passes: git commit and push once core.hooksPath is .githooks', () => {
+  assert.equal(runCommand('git commit -m "Add a module"', HOOKED).status, 0);
+  assert.equal(runCommand('git push origin feature-x', HOOKED).status, 0);
+});
+
+test('passes: git -C into a repo whose hooks are on', () => {
+  assert.equal(runCommand(`git -C ${HOOKED} commit -m "Add a module"`, UNHOOKED).status, 0);
+});
+
+test('passes: git commit outside a git work tree', () => {
+  assert.equal(runCommand('git commit -m "Add a module"', NEUTRAL).status, 0);
+});
+
+test('passes: other git commands while the hooks are off', () => {
+  assert.equal(runCommand('git status', UNHOOKED).status, 0);
+  assert.equal(runCommand('git log -1', UNHOOKED).status, 0);
+});
+
+test('refuses: gh pr merge by the builder', () => {
+  const r = runAs('builder', 'gh pr merge 12 --merge');
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /Only the lead merges/);
+});
+
+test('refuses: gh pr merge by the builder inside sh -c', () => {
+  assert.equal(runAs('builder', `sh -c 'gh pr merge 12 --merge'`).status, 2);
+});
+
+test('passes: gh pr merge by the lead', () => {
+  assert.equal(runAs('lead', 'gh pr merge 12 --merge').status, 0);
+});
+
+test('passes: gh pr merge with no agent_type (the owner in a plain session)', () => {
+  assert.equal(runCommand('gh pr merge 12 --merge').status, 0);
+});
+
+test('passes: other gh commands by the builder', () => {
+  assert.equal(runAs('builder', 'gh pr create --base main --title "x" --body-file .review/pr-body.md').status, 0);
+});
+
+test('the refusal names the safe route for each class', () => {
+  assert.match(runCommand(`cat ${ENV}`).stderr, /--exclude='\.env\*'/);
+  assert.match(runCommand('git commit -n -m x').stderr, /fix what the hook reported/);
+  assert.match(runCommand('git push -f').stderr, /git push origin --force-with-lease <your-branch>/);
+  assert.match(runCommand(`rg -n '\\${ENV}' src`).stderr, /search for dotenv or the variable name/);
+  assert.match(runCommand('git push --mirror origin').stderr, /push one named branch/);
+  assert.match(runCommand('git push origin --delete main').stderr, /never deleted/);
+  assert.match(runCommand('grep -rn KEY .').stderr, /--exclude='\.env\*'/);
+  assert.match(runCommand('git push origin feature-x:main').stderr, /pull request/);
+  assert.match(runCommand('gh pr merge 12 --admin').stderr, /--admin/);
+  assert.match(runCommand('rg -uu KEY').stderr, /ignored files/);
+});

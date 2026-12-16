@@ -1,0 +1,8 @@
+#!/bin/sh
+# Everything: lint, typecheck where the stack has one, the full tests, the
+# coverage floor from docs/project.md, the dependency audit, and the kit's
+# own tests. CI runs it on every pull request.
+# Until plan item 1, bootstrap, replaces this placeholder, it exits 78, which
+# CI reports as "not configured, skipped".
+echo "Stack not configured yet: plan item 1, bootstrap, wires the project checks."
+exit 78

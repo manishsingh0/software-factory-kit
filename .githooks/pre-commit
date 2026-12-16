@@ -1,0 +1,116 @@
+#!/bin/sh
+# Runs before every commit, in this order:
+#   1. gitleaks, the secret scanner, on the staged changes. It runs first so
+#      that no other step can let a secret through.
+#   2. The numbered-copy check.
+#   3. The docs-only fast path: a commit of Markdown docs needs no check.
+#   4. For a code commit: no unstaged or untracked work outside the commit.
+#   5. For a code commit: scripts/check-fast. Its exit code is this hook's.
+# Never bypass this hook. The command guard refuses --no-verify and the rest.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+
+# 1. Secret scan. --redact keeps a found secret out of the output, so it
+# never reaches an agent's context or a log.
+leaks_hint="Install gitleaks 8.19 or later. macOS: brew install gitleaks. Linux: download the release binary from https://github.com/gitleaks/gitleaks/releases and put it on your PATH."
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks is not installed, so the secret scan cannot run. $leaks_hint" >&2
+  exit 1
+fi
+leaks_version=$(gitleaks version 2>/dev/null | sed 's/^v//')
+leaks_major=$(printf '%s' "$leaks_version" | awk -F. '{print $1}')
+leaks_minor=$(printf '%s' "$leaks_version" | awk -F. '{print $2}')
+case "$leaks_major$leaks_minor" in
+  ''|*[!0-9]*)
+    echo "pre-commit: cannot read the gitleaks version (got \"$leaks_version\"). $leaks_hint" >&2
+    exit 1;;
+esac
+if [ "$leaks_major" -lt 8 ] || { [ "$leaks_major" -eq 8 ] && [ "$leaks_minor" -lt 19 ]; }; then
+  echo "pre-commit: gitleaks $leaks_version is too old; the scan needs 8.19 or later. $leaks_hint" >&2
+  exit 1
+fi
+if ! gitleaks git --pre-commit --staged --redact --no-banner --log-level warn .; then
+  echo "pre-commit: gitleaks found a secret in the staged changes. Unstage it, move the value to .env, rotate it if it was real, and commit again." >&2
+  exit 1
+fi
+
+# 2. Numbered copies ("index 2.html", "src 3/"). Cloud-sync tools on macOS
+# make them when two copies of a file meet, and a copy of a secrets file
+# holds the same secrets. A deletion of one is allowed.
+if ! kept=$(git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=d); then
+  echo "pre-commit: could not read the staged paths from git. Fix the git error above, then commit again." >&2
+  exit 1
+fi
+set +e
+copies=$(printf '%s\n' "$kept" | grep -E ' [0-9]+(\.[^/]*)?(/|$)')
+found=$?
+set -e
+if [ "$found" -gt 1 ]; then
+  echo "pre-commit: the numbered-copy check could not run grep. Fix it, then commit again." >&2
+  exit 1
+fi
+if [ "$found" -eq 0 ]; then
+  echo "pre-commit: a staged path looks like a numbered copy (a space and a number, as in \"index 2.html\"). Unstage it with git restore --staged. If it is a sync copy, delete it. If it is a real file, rename it without the space and number. Then commit again:" >&2
+  printf '%s\n' "$copies" >&2
+  exit 1
+fi
+
+# 3. Docs-only fast path: every staged path, deletions included, is a
+# Markdown file under docs/ or exactly AGENTS.md, CLAUDE.md or README.md,
+# and none is a symlink. An empty list counts.
+all=$(git -c core.quotePath=false diff --cached --name-only --no-renames)
+docs_only=1
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  case "$path" in
+    docs/*.md|AGENTS.md|CLAUDE.md|README.md) ;;
+    *) docs_only=0;;
+  esac
+done <<PATHS
+$all
+PATHS
+if [ "$docs_only" -eq 1 ]; then
+  # A symlink's mode is 120000. One under docs/ could point at code.
+  modes=$(git diff --cached --raw --no-renames --no-abbrev)
+  while read -r old new _; do
+    case "$old $new" in ':120000 '*|*' 120000') docs_only=0;; esac
+  done <<MODES
+$modes
+MODES
+fi
+if [ "$docs_only" -eq 1 ]; then
+  echo "pre-commit: docs-only commit: the secret scan and the copy check passed; the check is skipped."
+  exit 0
+fi
+
+# 4. The check below runs on the working tree. An unstaged change or an
+# untracked file would let it pass on work this commit does not hold.
+# Markdown docs are exempt: the lead commits them apart from code.
+unstaged=$(git -c core.quotePath=false diff --name-only)
+set +e
+outside=$(printf '%s\n' "$unstaged" | grep -v -e '^$' -e '^docs/.*\.md$' -e '^AGENTS\.md$' -e '^CLAUDE\.md$' -e '^README\.md$')
+found=$?
+set -e
+if [ "$found" -gt 1 ]; then
+  echo "pre-commit: the unstaged-change check could not run grep. Fix it, then commit again." >&2
+  exit 1
+fi
+if [ -n "$outside" ]; then
+  echo "pre-commit: these tracked files have unstaged changes, so the check would test work this commit does not hold. Stage or stash them, then commit again:" >&2
+  printf '%s\n' "$outside" >&2
+  exit 1
+fi
+untracked=$(git -c core.quotePath=false ls-files --others --exclude-standard -- ':(exclude)docs/')
+if [ -n "$untracked" ]; then
+  echo "pre-commit: these untracked files would be checked but not committed. Add them, delete them, or ignore them, then commit again:" >&2
+  printf '%s\n' "$untracked" >&2
+  exit 1
+fi
+
+# 5. Git passes GIT_DIR, GIT_INDEX_FILE and others to this hook. Without the
+# unset, a git command inside the check (the kit's own hook tests included)
+# would act on this repo instead of its own.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+echo "pre-commit: code commit: the secret scan and the path checks passed; scripts/check-fast follows."
+exec ./scripts/check-fast

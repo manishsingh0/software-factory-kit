@@ -1,0 +1,121 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git show *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git switch *)",
+      "Bash(git fetch *)",
+      "Bash(git pull *)",
+      "Bash(git rebase origin/main)",
+      "Bash(git rebase --continue)",
+      "Bash(git push origin *)",
+      "Bash(git ls-remote origin *)",
+      "Bash(gh pr create *)",
+      "Bash(gh pr view *)",
+      "Bash(gh pr edit *)",
+      "Bash(gh pr checks *)",
+      "Bash(gh pr merge *)",
+      "Bash(node --test *)",
+      "Bash(sh scripts/check)",
+      "Bash(sh scripts/check-fast)",
+      "Bash(sh scripts/setup.sh)"
+    ],
+    "deny": [
+      "Read(.env)",
+      "Read(.env.*)",
+      "Read(*.env)",
+      "Read(!.env.example)",
+      "Read(.envrc)",
+      "Edit(.env)",
+      "Edit(.env.*)",
+      "Edit(*.env)",
+      "Edit(!.env.example)",
+      "Edit(.envrc)",
+      "Read(*.pem)",
+      "Read(*.key)",
+      "Edit(*.pem)",
+      "Edit(*.key)"
+    ]
+  },
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/command-guard.mjs",
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "autoAllowBashIfSandboxed": false,
+    "excludedCommands": [
+      "gh pr create *",
+      "gh pr edit *",
+      "gh pr view *",
+      "gh pr checks *",
+      "gh pr merge *",
+      "git fetch *",
+      "git pull *",
+      "git push *",
+      "git ls-remote origin *"
+    ],
+    "network": {
+      "allowedDomains": [
+        "github.com"
+      ]
+    },
+    "credentials": {
+      "files": [
+        {
+          "path": "./.env",
+          "mode": "deny"
+        },
+        {
+          "path": "./**/.env",
+          "mode": "deny"
+        },
+        {
+          "path": "./.env.*",
+          "mode": "deny"
+        },
+        {
+          "path": "./**/.env.*",
+          "mode": "deny"
+        },
+        {
+          "path": "./*.env",
+          "mode": "deny"
+        },
+        {
+          "path": "./**/*.env",
+          "mode": "deny"
+        },
+        {
+          "path": "./.envrc",
+          "mode": "deny"
+        },
+        {
+          "path": "./**/.envrc",
+          "mode": "deny"
+        }
+      ]
+    }
+  }
+}

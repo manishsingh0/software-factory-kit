@@ -1,0 +1,64 @@
+# Secrets. .env.example is the one committed environment file.
+.env
+.env.*
+*.env
+!.env.example
+.envrc
+*.pem
+*.key
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Linux
+*~
+.directory
+
+# Editors (shared editor settings stay committed)
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*.sublime-workspace
+
+# Logs and temp files
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.bak
+*.orig
+
+# Claude Code local files
+.claude/settings.local.json
+.claude/worktrees/
+
+# In-loop review inputs and the builder's notes; never committed
+.review/
+
+# Build output and dependency folders
+node_modules/
+vendor/
+.venv/
+venv/
+__pycache__/
+*.pyc
+target/
+dist/
+build/
+out/
+coverage/
+.cache/
+*.tsbuildinfo

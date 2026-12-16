@@ -1,0 +1,286 @@
+// Tests for .githooks/. Each test commits in a temporary git repo that uses
+// the kit's hooks and a stub scripts/check-fast, so the result does not
+// depend on the real check.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, chmodSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+// This kit's attribution setting: "blocked" means the commit-msg hook
+// refuses AI attribution lines. Set it to "allowed" if you remove that check.
+const AI_TRAILERS = 'blocked';
+
+const KIT = fileURLToPath(new URL('../..', import.meta.url));
+const hasGitleaks = spawnSync('gitleaks', ['version']).status === 0;
+const SKIP = hasGitleaks ? false : 'gitleaks is not installed: every pre-commit case needs it. Install gitleaks 8.19 or later to run these tests.';
+if (SKIP) console.log(`githooks.test.mjs skipped: ${SKIP}`);
+
+// A clean git environment: no user or system config (commit.gpgsign and the
+// like), and none of the variables an outer hook passes down.
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+env.GIT_CONFIG_GLOBAL = '/dev/null';
+env.GIT_CONFIG_NOSYSTEM = '1';
+
+let repo;
+let remote;
+const git = (...args) => spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' });
+const write = (path, text) => {
+  mkdirSync(join(repo, path, '..'), { recursive: true });
+  writeFileSync(join(repo, path), text);
+};
+// The stub check-fast exits with the number in .review/stub-exit and leaves
+// .review/ran behind, so a test can set its result and see that it ran.
+const setCheck = (code) => {
+  write('.review/stub-exit', String(code));
+  rmSync(join(repo, '.review/ran'), { force: true });
+};
+const checkRan = () => existsSync(join(repo, '.review/ran'));
+
+function commit(paths, message) {
+  const add = git('add', '--', ...paths);
+  assert.equal(add.status, 0, add.stderr);
+  const r = git('commit', '-q', '-m', message);
+  if (r.status !== 0) git('reset', '-q');
+  return r;
+}
+
+before(() => {
+  if (SKIP) return;
+  repo = mkdtempSync(join(tmpdir(), 'kit-githooks-'));
+  assert.equal(git('init', '-q', '-b', 'main').status, 0);
+  git('config', 'user.name', 'Kit Test');
+  git('config', 'user.email', 'kit-test@example.com');
+  cpSync(join(KIT, '.githooks'), join(repo, '.githooks'), { recursive: true });
+  write('scripts/check-fast', '#!/bin/sh\ntouch .review/ran\nexit "$(cat .review/stub-exit)"\n');
+  chmodSync(join(repo, 'scripts/check-fast'), 0o755);
+  write('.gitignore', '.review/\n');
+  setCheck(0);
+  // The first commit goes in before the hooks are switched on.
+  git('add', '-A');
+  assert.equal(git('commit', '-q', '-m', 'Start the test repo').status, 0);
+  assert.equal(git('config', 'core.hooksPath', '.githooks').status, 0);
+  // An empty bare repo stands in for the remote, outside the work tree.
+  remote = mkdtempSync(join(tmpdir(), 'kit-remote-'));
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', remote], { env }).status, 0);
+  assert.equal(git('remote', 'add', 'origin', remote).status, 0);
+});
+
+after(() => {
+  if (repo) rmSync(repo, { recursive: true, force: true });
+  if (remote) rmSync(remote, { recursive: true, force: true });
+});
+
+test('a docs-only commit passes without running the check', { skip: SKIP }, () => {
+  setCheck(1);
+  write('docs/notes.md', '# Notes\n');
+  const r = commit(['docs/notes.md'], 'Add notes');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(checkRan(), false);
+});
+
+test('a staged secret is refused, and the output holds no secret', { skip: SKIP }, () => {
+  setCheck(0);
+  const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  const tail = [...randomBytes(36)].map((b) => alphabet[b % alphabet.length]).join('');
+  const fake = ['gh', 'p_'].join('') + tail;
+  write('src/config.js', `export const token = '${fake}';\n`);
+  const r = commit(['src/config.js'], 'Add config');
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /gitleaks found a secret/);
+  assert.equal((r.stdout + r.stderr).includes(fake), false);
+  rmSync(join(repo, 'src/config.js'));
+});
+
+test('a code commit runs scripts/check-fast and passes when it passes', { skip: SKIP }, () => {
+  setCheck(0);
+  write('src/app.js', 'export const answer = 42;\n');
+  const r = commit(['src/app.js'], 'Add the app module');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(checkRan(), true);
+});
+
+test('a code commit is refused when scripts/check-fast fails', { skip: SKIP }, () => {
+  setCheck(1);
+  write('src/app.js', 'export const answer = 43;\n');
+  const r = commit(['src/app.js'], 'Change the answer');
+  assert.notEqual(r.status, 0);
+  assert.equal(checkRan(), true);
+  git('checkout', '-q', '--', 'src/app.js');
+});
+
+test('a code commit is refused while other code has unstaged changes', { skip: SKIP }, () => {
+  setCheck(0);
+  write('src/app.js', 'export const answer = 44;\n');
+  write('src/other.js', 'export const other = 1;\n');
+  const r = commit(['src/other.js'], 'Add another module');
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /unstaged changes/);
+  assert.equal(checkRan(), false);
+  git('checkout', '-q', '--', 'src/app.js');
+  rmSync(join(repo, 'src/other.js'));
+});
+
+test('a numbered-copy path is refused', { skip: SKIP }, () => {
+  setCheck(0);
+  write('docs/index 2.md', '# Copy\n');
+  const r = commit(['docs/index 2.md'], 'Add a copy');
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /numbered copy/);
+  rmSync(join(repo, 'docs/index 2.md'));
+});
+
+test('a 61-character subject is refused', { skip: SKIP }, () => {
+  write('docs/a.md', 'a\n');
+  const subject = 'A'.repeat(61);
+  const r = commit(['docs/a.md'], subject);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /61 characters; the limit is 60/);
+});
+
+test('a 60-character subject passes', { skip: SKIP }, () => {
+  write('docs/a.md', 'b\n');
+  const r = commit(['docs/a.md'], 'A'.repeat(60));
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('a long subject that starts with "Merge " passes', { skip: SKIP }, () => {
+  write('docs/a.md', 'c\n');
+  const r = commit(['docs/a.md'], `Merge ${'b'.repeat(70)}`);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+const aiLines = [
+  'Co-Authored-By: Claude <noreply@anthropic.com>',
+  ['Claude', '-Session: https://claude', '.ai/code/x'].join(''),
+  'Generated with Claude Code',
+];
+
+for (const [n, line] of aiLines.entries()) {
+  test(`an AI attribution line ${n + 1} is ${AI_TRAILERS === 'blocked' ? 'refused' : 'accepted'}`, { skip: SKIP }, () => {
+    write('docs/a.md', `trailer ${n}\n`);
+    const r = commit(['docs/a.md'], `Update a\n\nWhy it changed.\n\n${line}`);
+    if (AI_TRAILERS === 'blocked') {
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, /AI attribution line/);
+    } else {
+      assert.equal(r.status, 0, r.stderr);
+    }
+  });
+}
+
+test('a human co-author line passes', { skip: SKIP }, () => {
+  write('docs/a.md', 'human\n');
+  const r = commit(['docs/a.md'], 'Update a\n\nCo-Authored-By: A Person <person@example.com>');
+  assert.equal(r.status, 0, r.stderr);
+});
+
+// pre-push. These run after the commit tests, so local main already holds
+// code commits when the first push goes out.
+test('the first push to an empty remote passes, code included', { skip: SKIP }, () => {
+  const r = git('push', '-q', 'origin', 'main');
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('a docs-only push to main passes', { skip: SKIP }, () => {
+  write('docs/pushed.md', '# Pushed\n');
+  assert.equal(commit(['docs/pushed.md'], 'Add pushed notes').status, 0);
+  const r = git('push', '-q', 'origin', 'main');
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('a code push to main is refused', { skip: SKIP }, () => {
+  setCheck(0);
+  write('src/pushed.js', 'export const pushed = 1;\n');
+  assert.equal(commit(['src/pushed.js'], 'Add a pushed module').status, 0);
+  const r = git('push', '-q', 'origin', 'main');
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /pre-push: .*pull request/);
+});
+
+test('the same code pushed to a feature branch passes', { skip: SKIP }, () => {
+  const r = git('push', '-q', 'origin', 'main:feature-x');
+  assert.equal(r.status, 0, r.stderr);
+});
+
+// scripts/setup.sh, run in its own temporary repo with a fake claude
+// command on PATH, so the test controls the version it reports.
+function runSetup({ claudeVersion, executable, uname }) {
+  const dir = mkdtempSync(join(tmpdir(), 'kit-setup-'));
+  try {
+    const run = (cmd, args, extra = {}) => spawnSync(cmd, args, { cwd: join(dir, 'repo'), env: { ...env, ...extra }, encoding: 'utf8' });
+    mkdirSync(join(dir, 'repo'));
+    mkdirSync(join(dir, 'bin'));
+    run('git', ['init', '-q', '-b', 'main']);
+    for (const path of ['.githooks', 'scripts']) cpSync(join(KIT, path), join(dir, 'repo', path), { recursive: true });
+    if (!executable) chmodSync(join(dir, 'repo', '.githooks/commit-msg'), 0o644);
+    writeFileSync(join(dir, 'bin', 'claude'), `#!/bin/sh\necho "${claudeVersion} (Claude Code)"\n`);
+    chmodSync(join(dir, 'bin', 'claude'), 0o755);
+    if (uname) {
+      // A fake uname stands in for another platform: -s gives the system,
+      // -r the kernel release (WSL kernels name Microsoft there).
+      writeFileSync(join(dir, 'bin', 'uname'), `#!/bin/sh\ncase "$1" in -r) echo "${uname.r}";; *) echo "${uname.s}";; esac\n`);
+      chmodSync(join(dir, 'bin', 'uname'), 0o755);
+    }
+    return run('sh', ['scripts/setup.sh'], { PATH: `${join(dir, 'bin')}:${process.env.PATH}` });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('setup.sh fails with the fix when a hook is not executable', () => {
+  const r = runSetup({ claudeVersion: '2.1.348', executable: false });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /chmod \+x \.githooks\/commit-msg/);
+});
+
+test('setup.sh fails when Claude Code is older than 2.1.341', () => {
+  const r = runSetup({ claudeVersion: '2.1.200', executable: true });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /Claude Code 2\.1\.341 or later \(found 2\.1\.200\)/);
+});
+
+test('setup.sh reports neither when hooks are executable and Claude Code is new enough', () => {
+  const r = runSetup({ claudeVersion: '2.1.348', executable: true });
+  assert.doesNotMatch(r.stderr, /chmod \+x|Claude Code 2\.1\.341/);
+});
+
+// The sandbox needs bubblewrap and socat on Linux and WSL2. The test checks
+// the message against what this machine really has on PATH.
+const onPath = (tool) => spawnSync('sh', ['-c', `command -v ${tool}`]).status === 0;
+
+for (const [name, uname] of [
+  ['Linux', { s: 'Linux', r: '6.8.0-45-generic' }],
+  ['WSL2', { s: 'Linux', r: '5.15.153.1-microsoft-standard-WSL2' }],
+]) {
+  test(`setup.sh on ${name} checks for bubblewrap and socat`, () => {
+    const r = runSetup({ claudeVersion: '2.1.348', executable: true, uname });
+    for (const [tool, label] of [['bwrap', /bubblewrap/], ['socat', /socat/]]) {
+      if (onPath(tool)) assert.doesNotMatch(r.stderr, new RegExp(`missing: ${label.source}`));
+      else {
+        assert.match(r.stderr, new RegExp(`missing: ${label.source}`));
+        assert.equal(r.status, 1);
+      }
+    }
+    assert.match(r.stderr + r.stdout, /apt-get install bubblewrap socat|bubblewrap and socat found/);
+  });
+}
+
+for (const [name, uname] of [
+  ['WSL1', { s: 'Linux', r: '4.4.0-19041-Microsoft' }],
+  ['native Windows', { s: 'MINGW64_NT-10.0-19045', r: '3.4.10' }],
+]) {
+  test(`setup.sh on ${name} says the sandbox needs WSL2`, () => {
+    const r = runSetup({ claudeVersion: '2.1.348', executable: true, uname });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /Claude Code will not start.*WSL2/);
+  });
+}
+
+test('setup.sh on macOS needs no bubblewrap', () => {
+  const r = runSetup({ claudeVersion: '2.1.348', executable: true, uname: { s: 'Darwin', r: '24.6.0' } });
+  assert.doesNotMatch(r.stderr, /bubblewrap|WSL2/);
+});

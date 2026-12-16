@@ -1,0 +1,534 @@
+#!/usr/bin/env node
+// PreToolUse hook on the Bash tool. A written rule is easy to forget; this
+// hook stops the command before it runs. It refuses five classes of command
+// and lets every other command through:
+//   1. a command that names a .env file other than .env.example, or a file
+//      ending in .env; a recursive grep that does not keep .env files out;
+//      a search told to read files git ignores;
+//   2. a command that bypasses a git hook, or a git commit or push while the
+//      kit's hooks are off (core.hooksPath is not .githooks);
+//   3. a force push with no branch named, or one to HEAD, @, main, master
+//      or a name the shell fills in; a mirror push; a push that deletes
+//      main or master, or writes another branch onto it; gh pr merge --admin;
+//   4. git rebase --exec, git diff --no-index, --output on any git command,
+//      git add --force, git switch --force or --discard-changes, gh pr merge
+//      by any agent but the lead, and gh pr edit --base;
+//   5. any command, when the hook input cannot be read.
+// It reads the command text only, never a script the command runs, so a
+// committed script may still load .env or set core.hooksPath.
+// Node built-ins only. Exit 2 blocks the call and hands stderr to Claude Code.
+
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const NAME = '.claude/hooks/command-guard.mjs';
+
+// Class 1. Secrets live in .env files. Once a value enters an agent's
+// context it can reach a log, a commit or a reply, so no tool reads one.
+// A .env name starts at ".env" with no letter, digit, "_", "$", ".", ")" or
+// "]" before it, so process.env, import.meta.env and os.environ are not
+// names. ".env", or ".envrc" (direnv keeps secrets there too), must end
+// there or go on with ".", "-" or "_", so a longer word such as
+// .environment.ts is no .env name. The name then runs on through letters,
+// digits, ".", "_" and "-". The flag i covers .ENV: macOS disks ignore
+// letter case.
+const ENV_NAME = /(?<![\w$.)\]])\.env(?:rc)?(?![a-z0-9])[\w.-]*/gi;
+// A file whose name ends in .env (prod.env, config/app.env) holds secrets
+// too. Its stem is a word or a dotted name, and nothing but a full stop
+// that ends a sentence comes after ".env". So process.env.PORT and
+// os.environ are not such names. Code reads the environment through a few
+// well-known objects (process.env, import.meta.env, Deno.env), so a stem
+// that ends in one of those is code, not a file name.
+const ENV_SUFFIX = /(?<![\w$])((?:[\w-]+\.)*[\w-]+)\.env(?!\.?[\w$])/gi;
+const ENV_OBJECTS = new Set(['process', 'meta', 'deno', 'bun', 'this', 'ctx', 'context']);
+// A .env name may appear where it keeps .env files out of a search: inside
+// the value of --exclude= or --exclude-dir= (grep), or of a negated glob
+// after -g, --glob or --iglob (rg -g '!.env*').
+const EXCLUDES = /(?:(?<![\w-])--exclude(?:-dir)?=['"]?|(?<![\w-])(?:-g|--i?glob)(?:=|\s+)['"]?!)[^\s'"]*$/;
+
+function namesEnvFile(command) {
+  for (const m of command.matchAll(ENV_NAME)) {
+    if (EXCLUDES.test(command.slice(0, m.index))) continue;
+    // A full stop after the name ends a sentence: ".env.example." is .env.example.
+    if (m[0].replace(/\.+$/, '').toLowerCase() !== '.env.example') return true;
+  }
+  for (const m of command.matchAll(ENV_SUFFIX)) {
+    if (EXCLUDES.test(command.slice(0, m.index))) continue;
+    if (!ENV_OBJECTS.has(m[1].split('.').pop().toLowerCase())) return true;
+  }
+  return false;
+}
+
+// Split a command into segments of words, the way a shell would at a first
+// approximation: quotes group, a backslash escapes, and ; & | ( ) newline and
+// backtick end a segment. A word that holds a space came from quotes and may
+// be a command string (sh -c "..."), so the caller checks it again.
+function segments(text) {
+  const out = [];
+  let words = [];
+  let word = '';
+  let inWord = false;
+  let quote = null;
+  const endWord = () => {
+    if (inWord) words.push(word);
+    word = '';
+    inWord = false;
+  };
+  const endSegment = () => {
+    endWord();
+    if (words.length) out.push(words);
+    words = [];
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (quote === "'") {
+      if (c === "'") quote = null;
+      else word += c;
+      continue;
+    }
+    if (quote === '"') {
+      if (c === '"') quote = null;
+      else if (c === '\\' && i + 1 < text.length && '"\\$`'.includes(text[i + 1])) word += text[++i];
+      else word += c;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      inWord = true;
+    } else if (c === '\\' && i + 1 < text.length) {
+      if (text[i + 1] !== '\n') word += text[i + 1];
+      inWord = true;
+      i += 1;
+    } else if (' \t\r'.includes(c)) {
+      endWord();
+    } else if (';&|()\n`'.includes(c)) {
+      endSegment();
+    } else {
+      word += c;
+      inWord = true;
+    }
+  }
+  endSegment();
+  return out;
+}
+
+const isGit = (w) => w === 'git' || w.endsWith('/git');
+const HOOKS_PATH = 'core.hookspath';
+
+// Git global options that take the next word as their value.
+const GLOBAL_WITH_ARG = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path']);
+
+// Class 2. The git hooks run the secret scan and the checks. A bypass lets
+// a secret or a red check into history, so every route around them is
+// refused: --no-verify (and its abbreviations, which git accepts),
+// git commit -n, git -c core.hooksPath=..., and a git config that writes
+// core.hooksPath.
+function bypassesHooks(words) {
+  // GIT_CONFIG_PARAMETERS and GIT_CONFIG_KEY_<n> set config for one command.
+  if (words.some((w) => /^GIT_CONFIG_/i.test(w) && w.toLowerCase().includes(HOOKS_PATH))) return true;
+  const g = words.findIndex(isGit);
+  if (g < 0) return false;
+  let i = g + 1;
+  while (i < words.length && words[i].startsWith('-')) {
+    const w = words[i];
+    if (w.toLowerCase().includes(HOOKS_PATH)) return true;
+    if (GLOBAL_WITH_ARG.has(w)) {
+      if ((words[i + 1] ?? '').toLowerCase().includes(HOOKS_PATH)) return true;
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  const sub = words[i];
+  const args = words.slice(i + 1);
+  if (args.some((w) => w.length >= 9 && '--no-verify'.startsWith(w))) return true;
+  if (sub === 'commit' && commitSkipsHooks(args)) return true;
+  if (sub === 'config' && configWritesHooksPath(args)) return true;
+  return false;
+}
+
+// Short options of git commit that take a value: the rest of the cluster,
+// or the next word, is that value, not more options.
+const COMMIT_VALUE = 'mFcCtSu';
+const COMMIT_VALUE_LONG = new Set(['--message', '--file', '--author', '--date', '--template', '--reuse-message', '--reedit-message', '--fixup', '--squash', '--trailer', '--cleanup', '--pathspec-from-file']);
+
+function commitSkipsHooks(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const w = args[i];
+    if (w === '--') return false;
+    if (COMMIT_VALUE_LONG.has(w)) {
+      i += 1;
+      continue;
+    }
+    if (/^-[A-Za-z]+$/.test(w)) {
+      for (const c of w.slice(1)) {
+        if (c === 'n') return true;
+        if (COMMIT_VALUE.includes(c)) {
+          // "-m" alone takes the next word; "-mtext" holds its own value.
+          if (w.endsWith(c) && 'mFcCt'.includes(c)) i += 1;
+          break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function configWritesHooksPath(args) {
+  const lower = args.map((w) => w.toLowerCase());
+  const at = lower.indexOf(HOOKS_PATH);
+  if (at < 0) return false;
+  const readOnly = ['--get', '--get-all', '--get-regexp', '--list', '-l', 'get', 'list', '--show-origin', '--show-scope'];
+  const writing = ['--unset', '--unset-all', '--add', '--replace-all', 'set', 'unset', '--rename-section', '--remove-section'];
+  if (lower.some((w) => writing.includes(w))) return true;
+  if (lower.some((w) => readOnly.includes(w))) return false;
+  // git config <key> reads; git config <key> <value> writes.
+  return at + 1 < args.length;
+}
+
+// Class 3. A force push rewrites history on the remote. On main or master
+// it can drop merged work for everyone. The hook sees only the command text,
+// not the current branch, so a force push must name its destination branch,
+// and that branch must not be main or master. HEAD and @ name whatever is
+// checked out, so they count as no name. A mirror push overwrites every
+// branch, and a delete of main or master removes it, so both are refused too.
+const PUSH_VALUE = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
+const PROTECTED = new Set(['main', 'master']);
+
+function pushVerdict(words) {
+  const g = words.findIndex(isGit);
+  if (g < 0) return null;
+  let i = g + 1;
+  while (i < words.length && words[i].startsWith('-')) i += GLOBAL_WITH_ARG.has(words[i]) ? 2 : 1;
+  if (words[i] !== 'push') return null;
+  let force = false;
+  let del = false;
+  const positional = [];
+  const args = words.slice(i + 1);
+  for (let j = 0; j < args.length; j += 1) {
+    const w = args[j];
+    if (PUSH_VALUE.has(w)) {
+      j += 1;
+    } else if (w === '--mirror') {
+      return 'mirror';
+    } else if (w.startsWith('--forc')) {
+      force = true;
+    } else if (w === '--delete') {
+      del = true;
+    } else if (/^-[A-Za-z0-9]+$/.test(w)) {
+      if (w.includes('f')) force = true;
+      if (w.includes('d')) del = true;
+      if (w.endsWith('o')) j += 1;
+    } else if (!w.startsWith('-')) {
+      positional.push(w);
+    }
+  }
+  const refspecs = positional.slice(1).map((r) => {
+    const plus = r.startsWith('+');
+    const spec = plus ? r.slice(1) : r;
+    const colon = spec.lastIndexOf(':');
+    const src = colon >= 0 ? spec.slice(0, colon) : spec;
+    const dest = (colon >= 0 ? spec.slice(colon + 1) : spec).replace(/^refs\/heads\//, '');
+    return { plus, src, dest, deletes: del || (colon >= 0 && src === '') };
+  });
+  if (refspecs.some((r) => r.deletes && PROTECTED.has(r.dest))) return 'delete';
+  // Code reaches main only by a pull request merge. Pushing local main to
+  // main (the lead's docs route) passes; another branch onto main does not.
+  if (refspecs.some((r) => !r.deletes && PROTECTED.has(r.dest) && r.src.replace(/^refs\/heads\//, '') !== r.dest)) return 'onto';
+  if (refspecs.some((r) => r.plus)) force = true;
+  if (!force) return null;
+  if (refspecs.length === 0) return 'push';
+  // $, a backtick or * means the shell or git picks the branch at run time,
+  // so the hook cannot see which branch it is.
+  if (refspecs.some((r) => PROTECTED.has(r.dest) || r.dest === 'HEAD' || r.dest === '@' || r.dest === '' || /[$`*]/.test(r.dest))) return 'push';
+  return null;
+}
+
+// Class 4. Git options that run a command, read any file, discard work or stage
+// ignored files:
+//   - git rebase --exec or -x runs a command on each commit;
+//   - git diff --no-index reads any file, .env files included, and
+//     --output writes one;
+//   - git add -f or --force stages files .gitignore keeps out, such as .env;
+//   - git switch -f, --force or --discard-changes throws away work.
+const SHORT_VALUE = { rebase: 'sXCx', add: '', switch: 'cC' };
+
+function gitSub(words) {
+  const g = words.findIndex(isGit);
+  if (g < 0) return null;
+  let i = g + 1;
+  while (i < words.length && words[i].startsWith('-')) i += GLOBAL_WITH_ARG.has(words[i]) ? 2 : 1;
+  return { sub: words[i], args: words.slice(i + 1) };
+}
+
+function hasShort(args, letter, valueLetters) {
+  for (const w of args) {
+    if (w === '--') return false;
+    if (!/^-[A-Za-z]+$/.test(w)) continue;
+    for (const c of w.slice(1)) {
+      if (c === letter) return true;
+      if (valueLetters.includes(c)) break;
+    }
+  }
+  return false;
+}
+
+function gitRiskyOption(words) {
+  const git = gitSub(words);
+  if (!git) return null;
+  const { sub, args } = git;
+  const long = (...names) => args.some((w) => names.some((n) => w === n || w.startsWith(`${n}=`)));
+  if (sub === 'rebase' && (long('--exec') || hasShort(args, 'x', SHORT_VALUE.rebase))) return 'rebaseExec';
+  if (sub === 'diff' && long('--no-index')) return 'diffFile';
+  // --output makes diff, log, show and others write a file.
+  if (long('--output')) return 'gitOutput';
+  if (sub === 'add' && (long('--force') || hasShort(args, 'f', SHORT_VALUE.add))) return 'addForce';
+  if (sub === 'switch' && (long('--force', '--discard-changes') || hasShort(args, 'f', SHORT_VALUE.switch))) return 'switchForce';
+  return null;
+}
+
+// Class 2, by another route. In a fresh clone where scripts/setup.sh never
+// ran, core.hooksPath is unset and the kit's git hooks never run: no secret
+// scan, no check. So git commit and git push are refused until it is
+// .githooks in the repository the command acts on: the working directory,
+// a cd earlier in the same command, or the path after git -C. A command
+// outside a git work tree passes. A path the shell fills in ($VAR, $(...),
+// backticks) can't be checked from the text, so commit and push refuse it.
+const dynamic = (path) => /[$`]/.test(path);
+
+function hooksVerdict(words, cwd) {
+  const g = words.findIndex(isGit);
+  if (g < 0) return null;
+  let dir = cwd;
+  let i = g + 1;
+  while (i < words.length && words[i].startsWith('-')) {
+    if (words[i] === '-C' && words[i + 1] !== undefined) dir = dir === null || dynamic(words[i + 1]) ? null : resolve(dir, words[i + 1]);
+    i += GLOBAL_WITH_ARG.has(words[i]) ? 2 : 1;
+  }
+  if (words[i] !== 'commit' && words[i] !== 'push') return null;
+  if (dir === null) return 'hooksUnknown';
+  // Variables an outer git sets would point these reads at another repo.
+  const env = { ...process.env };
+  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX']) delete env[name];
+  const git = (...args) => spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', env });
+  const inside = git('rev-parse', '--is-inside-work-tree');
+  if (inside.status !== 0 || inside.stdout.trim() !== 'true') return null;
+  return git('config', '--get', 'core.hooksPath').stdout.trim() === '.githooks' ? null : 'hooksOff';
+}
+
+// The working directory after a cd segment: null when the shell fills it in.
+function afterCd(words, dir) {
+  if (words[0] !== 'cd') return dir;
+  const target = words.find((w, k) => k > 0 && !w.startsWith('-'));
+  if (target === undefined) return process.env.HOME ?? dir;
+  if (dir === null || dynamic(target)) return null;
+  return resolve(dir, target.replace(/^~(?=\/|$)/, process.env.HOME ?? '~'));
+}
+
+// Pull request rules:
+//   - only the lead merges. Claude Code names the agent in agent_type when
+//     the session runs with --agent or inside a subagent; with no agent
+//     name, the owner is at the keyboard, so the merge passes;
+//   - gh pr merge --admin merges past branch protection and red checks;
+//   - gh pr edit --base moves a pull request onto another branch.
+function ghVerdict(words, agentType) {
+  const g = words.findIndex((w) => w === 'gh' || w.endsWith('/gh'));
+  if (g < 0 || words[g + 1] !== 'pr') return null;
+  const args = words.slice(g + 3);
+  const has = (name) => args.some((w) => w === name || w.startsWith(`${name}=`));
+  if (words[g + 2] === 'merge') {
+    if (typeof agentType === 'string' && agentType !== 'lead') return 'mergeRole';
+    if (has('--admin')) return 'admin';
+  }
+  if (words[g + 2] === 'edit' && (has('--base') || args.includes('-B'))) return 'editBase';
+  return null;
+}
+
+// Class 1, by another route. rg and git grep skip files git ignores, .env
+// files included, unless a flag tells them not to.
+const RG_VALUE_SHORT = 'efgtTmABCEjMrd';
+
+function searchReadsIgnored(words) {
+  const r = words.findIndex((w) => w === 'rg' || w.endsWith('/rg'));
+  if (r >= 0) {
+    for (const w of words.slice(r + 1)) {
+      if (w === '--') break;
+      if (w.startsWith('--no-ignore') || w === '--unrestricted') return true;
+      if (/^-[A-Za-z]+$/.test(w)) {
+        for (const c of w.slice(1)) {
+          if (c === 'u') return true;
+          if (RG_VALUE_SHORT.includes(c)) break;
+        }
+      }
+    }
+  }
+  const g = words.findIndex(isGit);
+  if (g >= 0) {
+    let i = g + 1;
+    while (i < words.length && words[i].startsWith('-')) i += GLOBAL_WITH_ARG.has(words[i]) ? 2 : 1;
+    if (words[i] === 'grep' && words.slice(i + 1).includes('--no-index')) return true;
+  }
+  return false;
+}
+
+// Class 1, by another route. A recursive grep reads every file under its
+// folders, .env files included, and prints matching lines. It must carry
+// excludes that cover .env, .env.* and .envrc names (--exclude='.env*'
+// does), or --include patterns that none of those names match
+// (--include='*.ts').
+const GREP_VALUE_SHORT = 'efmABCdD';
+
+function globMatches(glob, name) {
+  const re = glob.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+  return new RegExp(`^${re}$`).test(name);
+}
+
+function grepReadsEnv(words) {
+  const g = words.findIndex((w) => /(^|\/)[ef]?grep$/.test(w));
+  if (g < 0 || (g > 0 && isGit(words[g - 1]))) return false;
+  let recursive = false;
+  const excludes = [];
+  const includes = [];
+  const args = words.slice(g + 1);
+  for (let j = 0; j < args.length; j += 1) {
+    const w = args[j];
+    if (w === '--') break;
+    if (w === '--recursive' || w === '--dereference-recursive' || w === '--directories=recurse') recursive = true;
+    else if (w.startsWith('--exclude=')) excludes.push(w.slice('--exclude='.length));
+    else if (w === '--exclude') excludes.push(args[(j += 1)] ?? '');
+    else if (w.startsWith('--include=')) includes.push(w.slice('--include='.length));
+    else if (w === '--include') includes.push(args[(j += 1)] ?? '');
+    else if (/^-[A-Za-z]+$/.test(w)) {
+      for (let k = 1; k < w.length; k += 1) {
+        const c = w[k];
+        if (c === 'r' || c === 'R') recursive = true;
+        if (GREP_VALUE_SHORT.includes(c)) {
+          const value = k + 1 < w.length ? w.slice(k + 1) : args[(j += 1)];
+          if (c === 'd' && value === 'recurse') recursive = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!recursive) return false;
+  const names = ['.env', '.env.local', '.envrc'];
+  const excluded = (name) => excludes.some((x) => globMatches(x.toLowerCase(), name));
+  if (names.every(excluded)) return false;
+  // Only files that match an --include are read.
+  const included = (name) => includes.some((x) => globMatches(x.toLowerCase(), name));
+  if (includes.length > 0 && !names.some(included)) return false;
+  return true;
+}
+
+// Checks a command and each quoted command string inside it.
+function gitVerdict(text, agentType, cwd, depth = 0) {
+  let dir = cwd;
+  for (const words of segments(text)) {
+    dir = afterCd(words, dir);
+    if (bypassesHooks(words)) return 'hook';
+    const hooks = hooksVerdict(words, dir);
+    if (hooks) return hooks;
+    const push = pushVerdict(words);
+    if (push) return push;
+    const gh = ghVerdict(words, agentType);
+    if (gh) return gh;
+    const risky = gitRiskyOption(words);
+    if (risky) return risky;
+    if (grepReadsEnv(words)) return 'grep';
+    if (searchReadsIgnored(words)) return 'ignored';
+    if (depth < 3) {
+      for (const w of words) {
+        if (/\s/.test(w)) {
+          const nested = gitVerdict(w, agentType, dir, depth + 1);
+          if (nested) return nested;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const MESSAGES = {
+  env:
+    'this command names a .env file, or a file ending in .env, other than .env.example. No tool reads, prints or edits a .env file. ' +
+    'Instead: name the variable and the committed script that reads it; that script prints only whether the variable is set. ' +
+    'To find where code loads the variables, search for dotenv or the variable name. ' +
+    "To keep .env files out of a search, add --exclude='.env*'. " +
+    'To mention the file name in a commit message, write the message to a file and use git commit -F <file>.',
+  hook:
+    'this command bypasses a git hook (--no-verify, commit -n, or a change to core.hooksPath). ' +
+    'Instead: fix what the hook reported and commit again. scripts/setup.sh is the one place that sets core.hooksPath.',
+  hooksOff:
+    "the kit's git hooks are off in this repository: core.hooksPath is not .githooks, so no secret scan or check would run. Instead: run sh scripts/setup.sh, then retry.",
+  hooksUnknown:
+    'git commit and git push must name the repository path literally (no $VAR, $(...) or backticks after cd or git -C), so the guard can check that the kit\'s git hooks are on. Instead: use the literal path.',
+  push:
+    'this force push names no branch, names HEAD or @, or names main or master. ' +
+    'Instead: name the remote and your branch, for example git push origin --force-with-lease <your-branch>. Main and master are never force-pushed.',
+  mirror:
+    'git push --mirror overwrites every branch on the remote, main included. Instead: push one named branch, for example git push origin <your-branch>.',
+  onto:
+    'this push writes main or master from another branch. Code reaches main only by merging a pull request. ' +
+    'Instead: push your branch with git push origin <your-branch>, and open a pull request.',
+  mergeRole:
+    'Only the lead merges a pull request. Instead: return the pull request URL to the lead with your evidence.',
+  editBase:
+    'gh pr edit --base moves the pull request onto another branch. Instead: keep the base the brief names; edit the title or body only.',
+  admin:
+    'gh pr merge --admin merges past the branch rules and red checks. Instead: wait for green CI with gh pr checks --watch, then merge without --admin.',
+  rebaseExec:
+    'git rebase --exec runs a command on each commit, out of the guard\'s sight. Instead: run git rebase origin/main, then run scripts/check.',
+  diffFile:
+    'git diff --no-index can read any file, .env files included. Instead: diff tracked files with git diff <range>.',
+  gitOutput:
+    '--output makes git write a file. Instead: let git print its output.',
+  addForce:
+    'git add --force stages files .gitignore keeps out, such as .env files. Instead: stage only files git does not ignore; a change to .gitignore needs a brief that names it.',
+  switchForce:
+    'git switch --force or --discard-changes throws away uncommitted work. Instead: commit or stash the work, then switch.',
+  ignored:
+    'this search reads files git ignores, .env files included (rg -u, rg --no-ignore, or git grep --no-index). ' +
+    'Instead: drop that flag. rg and git grep skip ignored files by default.',
+  delete:
+    'this push deletes main or master. Main and master are never deleted from the remote. Instead: delete only your own branch, for example git push origin --delete <your-branch>.',
+  grep:
+    'this recursive grep can read .env files and print their lines. ' +
+    "Instead: add --exclude='.env*', which also covers .env.* and .envrc, or use rg or git grep, which skip files git ignores.",
+};
+
+export function verdict(command, agentType, cwd = process.cwd()) {
+  if (namesEnvFile(command)) return 'env';
+  return gitVerdict(command, agentType, cwd);
+}
+
+function refuse(text) {
+  process.stderr.write(`Refused by ${NAME}: ${text}\n`);
+  process.exit(2);
+}
+
+// Class 5. If the input format changes, a guard that passes what it cannot
+// read would fail open without anyone noticing. It refuses instead.
+function unreadable() {
+  refuse(
+    "the hook could not read a command from its input, so it refuses every command. Claude Code's hook input format may have changed. " +
+      'Stop and tell the owner. Do not edit or remove the guard to get past it.',
+  );
+}
+
+function main() {
+  let input;
+  try {
+    input = JSON.parse(readFileSync(0, 'utf8'));
+  } catch {
+    unreadable();
+  }
+  const command = input?.tool_input?.command;
+  if (typeof command !== 'string') unreadable();
+  const cwd = typeof input?.cwd === 'string' ? input.cwd : process.cwd();
+  const why = verdict(command, input?.agent_type, cwd);
+  if (why) refuse(MESSAGES[why]);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

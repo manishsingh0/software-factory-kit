@@ -1,0 +1,59 @@
+#!/bin/sh
+# Code reaches main only by merging a pull request, after review and green
+# CI. A local merge pushed straight to main would skip all of that, so this
+# hook refuses a push to main or master that changes any path outside the
+# docs-only set pre-commit uses: Markdown under docs/, AGENTS.md, CLAUDE.md
+# and README.md, none a symlink. Pushes to other branches pass.
+# When the remote branch does not exist yet (a new repo, the first publish),
+# there is nothing to compare with, so the push passes.
+# gh pr merge merges on the server and runs no local hook.
+set -eu
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main|refs/heads/master) ;;
+    *) continue;;
+  esac
+  branch=${remote_ref#refs/heads/}
+  case "$local_sha" in
+    *[!0]*) ;;
+    *) echo "pre-push: this push deletes $branch on the remote. $branch is never deleted." >&2; exit 1;;
+  esac
+  case "$remote_sha" in
+    *[!0]*) ;;
+    *) continue;;
+  esac
+  if ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+    echo "pre-push: the remote $branch has commits this clone lacks. Run git pull --rebase origin $branch, then push again." >&2
+    exit 1
+  fi
+
+  paths=$(git -c core.quotePath=false diff --name-only --no-renames "$remote_sha" "$local_sha")
+  code=
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    case "$path" in
+      docs/*.md|AGENTS.md|CLAUDE.md|README.md) ;;
+      *) code="$code$path
+";;
+    esac
+  done <<PATHS
+$paths
+PATHS
+  # A symlink's mode is 120000. One under docs/ could point at code.
+  modes=$(git diff --raw --no-renames --no-abbrev "$remote_sha" "$local_sha")
+  while read -r old new _; do
+    case "$old $new" in ':120000 '*|*' 120000') code="${code}a symlink
+";;
+    esac
+  done <<MODES
+$modes
+MODES
+
+  if [ -n "$code" ]; then
+    echo "pre-push: this push to $branch changes code, which reaches $branch only by a merged pull request. Push your branch with git push origin <your-branch> and open a pull request. Changed paths outside docs:" >&2
+    printf '%s' "$code" >&2
+    exit 1
+  fi
+done
+exit 0

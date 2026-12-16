@@ -1,0 +1,33 @@
+#!/bin/sh
+# Checks each commit message.
+#   1. The subject is 60 characters or fewer, so it reads in one line of
+#      git log. Git writes "Merge ..." and "Revert ..." subjects itself, so
+#      those pass.
+#   2. AI attribution lines are refused, so history names its human authors
+#      only: a Co-Authored-By line naming Claude or Anthropic, a
+#      Claude-Session line, a "Generated with" line naming Claude, and any
+#      line with an Anthropic noreply address or a Claude session link.
+#      Human co-authors and other tools' lines pass.
+# It refuses nothing else. Lines starting with # are git's comments.
+set -eu
+msg_file=$1
+
+body=$(grep -v '^#' "$msg_file" || true)
+subject=$(printf '%s\n' "$body" | awk 'NF { print; exit }')
+
+case "$subject" in
+  'Merge '*|'Revert '*) ;;
+  *)
+    # Count characters, not bytes: drop UTF-8 continuation bytes first.
+    length=$(printf '%s' "$subject" | LC_ALL=C tr -d '\200-\277' | wc -c | tr -d ' ')
+    if [ "$length" -gt 60 ]; then
+      echo "commit-msg: the subject has $length characters; the limit is 60. Shorten it and move the detail to the body." >&2
+      exit 1
+    fi;;
+esac
+
+if printf '%s\n' "$body" | grep -qiE '^[[:space:]]*co-authored-by:.*(claude|anthropic)|^[[:space:]]*claude-session:|generated with.*claude|noreply@anthropic\.com|claude\.ai/code'; then
+  echo "commit-msg: the message holds an AI attribution line (a Claude co-author, a session line or link, or a \"Generated with\" line naming Claude). Remove it and commit again." >&2
+  exit 1
+fi
+exit 0

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Git skips pre-commit when it records a merge commit. A merge brings in
+# changes, so the same checks apply: run pre-commit, secret scan first.
+exec "$(dirname "$0")/pre-commit"
