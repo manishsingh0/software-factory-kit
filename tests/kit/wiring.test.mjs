@@ -283,6 +283,18 @@ test('gap 3: the sandbox denies writes to the project .githooks/ only', () => {
   assert.deepEqual(sandbox.filesystem?.denyWrite, ['./.githooks']);
 });
 
+// The guard sends some commands to the owner with one phrase. The lead and
+// the builder each say, by that phrase, what to do with such a command.
+test('gap 3: the lead and the builder handle each command the guard sends to the owner', () => {
+  const phrase = 'ask the owner to run';
+  assert.ok(read('.claude/hooks/command-guard.mjs').includes(`Instead: ${phrase}`));
+  for (const path of ['.claude/agents/lead.md', '.claude/agents/builder.md']) {
+    assert.ok(read(path).includes(`"${phrase}"`), `${path} names the phrase`);
+  }
+  // After a merge the lead switches to main; on some branches the owner runs it.
+  assert.match(read('.claude/agents/lead.md'), /^12\. .*\.claude\/settings\.json.*the owner runs it/m);
+});
+
 test('protect-main.sh is not pre-allowed', () => {
   const allow = JSON.parse(read('.claude/settings.json')).permissions?.allow ?? [];
   assert.equal(allow.some((rule) => rule.includes('protect-main')), false);
