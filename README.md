@@ -92,7 +92,7 @@ Steps:
 | [.env.example](.env.example) | Placeholder environment variables; copy to `.env` |
 | [.gitignore](.gitignore) | Secrets, OS and editor files, build output |
 | [.gitattributes](.gitattributes) | Line endings and binary types |
-| [.claude/settings.json](.claude/settings.json) | The command guard hook, deny rules and attribution settings |
+| [.claude/settings.json](.claude/settings.json) | The command guard hook, deny and ask rules, sandbox and attribution settings |
 | [.claude/hooks/command-guard.mjs](.claude/hooks/command-guard.mjs) | Refuses risky shell commands |
 | [.claude/agents/lead.md](.claude/agents/lead.md) | The lead role |
 | [.claude/agents/spec-writer.md](.claude/agents/spec-writer.md) | The spec-writer role |
@@ -133,12 +133,14 @@ Steps:
 - **Coverage floor, licence policy and Tier 1 list.** docs/project.md, sections 7, 6 and 5.
 - **Attribution.** The commit-msg hook refuses Claude attribution lines, and `.claude/settings.json` sets `"attribution"` to empty values. Keep that form: `"attribution": false` makes older versions skip the whole file, guard included.
 - **Guard, deny rules and sandbox.** [Safety layers](docs/how-it-works.md#safety-layers) says what each covers. Keep the deny rules in their order.
+- **Guardrails and written rules.** The sandbox keeps `.githooks/` and Claude Code's own settings, hooks and agent files read-only for shell commands. `.github/` and `docs/project.md` stay written rules that the pressure-tester checks: bootstrap edits the CI workflow, so the sandbox can't block `.github/`. An Edit of any of those three paths asks you first. [Guardrails and written rules](docs/how-it-works.md#guardrails-and-written-rules) lists each boundary.
 
 ## Costs and limits
 
-- `.claude/settings.json` pre-allows the routine commands: `git` status, diff, log, show, add, commit, switch, fetch and pull; `git rebase origin/main` and `--continue`; `git push origin` and `git ls-remote origin`; `gh pr` create, view, edit, checks and merge; `node --test`; and `sh scripts/check`, `sh scripts/check-fast` and `sh scripts/setup.sh`. The guard still runs before each. Claude Code asks before any other command.
+- `.claude/settings.json` pre-allows the routine commands: `git` status, diff, log, show, add, commit, switch, fetch and pull; `git rebase origin/main` and `--continue`, though the guard sends `--continue` to you; `git push origin` and `git ls-remote origin`; `gh pr` create, view, edit, checks and merge; `node --test`; and `sh scripts/check`, `sh scripts/check-fast` and `sh scripts/setup.sh`. The guard still runs before each. Claude Code asks before any other command.
 - Sandboxed commands, your own tests included, reach only github.com and can't read `.env` files, `.env.example` included. Run work that needs real secrets outside Claude Code. The guard also refuses a few safe commands, such as `cp .env.example .env`; run those yourself.
 - The guard refuses `git commit` and `git push` until `sh scripts/setup.sh` has switched the hooks on.
+- Some commands go to you to run in your own shell: a push of a branch that changes `.githooks/`, a switch across Claude Code's read-only files, and a rebase `--continue`, `--skip` or `--abort`. The lead asks you each time. [Commands you run](docs/how-it-works.md#commands-you-run) says what to check first.
 - Every role runs a large model at high effort. One behaviour change takes 7 subagent runs when reviews find nothing, and 13 with one spec fix, one round of review fixes and one build fix-up.
 - The method can't rescue a vague spec.
 - Tested on macOS only; the CI workflow targets Ubuntu.

@@ -14,7 +14,7 @@ CLAUDE.md imports this file, so Claude Code reads it. Other agent tools that rea
 6. Guardrail first. When an agent or the code fails, add a hook, a test, a lint rule or a deny rule. Add a written rule only when no guardrail can stop the failure. Log each failure that changed a rule.
 7. Pass bars are set before the run. A missed bar is recorded as failed.
 8. Proportion. Prefer the cheapest fix that prevents a real harm. A review may find nothing, and says so.
-9. Keep secrets out of an agent's context. A command guard, deny rules and a sandbox stop the common ways a tool reads a `.env` file, and a secret scanner runs on every commit. None of these is a hard security boundary; a virtual machine is.
+9. Keep secrets out of an agent's context. A command guard, deny rules and a sandbox stop the common ways a tool reads a `.env`, `*.pem` or `*.key` file, and a secret scanner runs on every commit. The sandbox also keeps `.githooks/` and Claude Code's own settings, hooks and agent files read-only. None of these is a hard security boundary; a virtual machine is.
 10. Plain writing. One term per concept, short sentences, numbered steps, exact numbers, no filler.
 
 ## 1. Read first
@@ -111,6 +111,7 @@ The builder runs these steps for each brief.
 12. Prove each move of main with `git ls-remote origin main`.
 13. The commit-msg hook refuses co-author, session and "generated with" lines that name Claude. Commits name their human authors only.
 14. Run each git and gh command on its own, never chained with `&&` or `;`. The sandbox keeps a chained call sandboxed, so `git push` and `gh pr` lose their exclusion and fail.
+15. When the guard ends a refusal with "Instead: ask the owner to run `<command>`", never work around it. A subagent returns the exact command to the lead. The lead asks the owner to run it, then resumes the work. docs/how-it-works.md, "Commands you run", lists the cases.
 
 ## 7. Engineering standards
 
