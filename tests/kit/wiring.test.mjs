@@ -3,11 +3,11 @@
 // its agent file.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { join, relative } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 const KIT = fileURLToPath(new URL('../..', import.meta.url));
 const read = (path) => readFileSync(join(KIT, path), 'utf8');
@@ -304,16 +304,58 @@ test('protect-main.sh is not pre-allowed', () => {
 // points an adopter at nothing. Comments and messages state the reason.
 const REVIEW_ID = /\bR[0-9]+-[A-Za-z]+[0-9]+\b|review findings? R[0-9]/;
 
+// The scan covers a fixed list, not whole folders: an adopter may add a
+// file anywhere, even in .claude/agents/ or tests/kit/. The list holds the
+// rule files the lead edits only within the kit's rules, and each shipped
+// file that no step of the flow fills in. Left out: README.md and
+// scripts/check and check-fast, which the adopter and bootstrap fill in;
+// every other docs/ file, which ships as a template; .claude/settings.json
+// and .github/workflows/check.yml, which bootstrap edits.
+const REVIEW_ID_SCANNED = [
+  'AGENTS.md',
+  'CLAUDE.md',
+  'docs/how-it-works.md',
+  ...['lead', 'spec-writer', 'spec-reviewer', 'brief-reviewer', 'builder', 'code-reviewer', 'pressure-tester'].map((n) => `.claude/agents/${n}.md`),
+  '.claude/hooks/command-guard.mjs',
+  ...['pre-commit', 'commit-msg', 'pre-merge-commit', 'pre-push'].map((h) => `.githooks/${h}`),
+  ...['command-guard', 'githooks', 'wiring'].map((t) => `tests/kit/${t}.test.mjs`),
+  'scripts/setup.sh',
+  'scripts/protect-main.sh',
+  '.github/pull_request_template.md',
+  ...RULESETS,
+];
+
+// Secret files are never read, not even to scan them.
+const SECRET_FILE = new RegExp(`(^\\.e${'nv'})|(\\.e${'nv'}$)|\\.(pem|key)$`, 'i');
+
+function reviewIdHits(root) {
+  const paths = REVIEW_ID_SCANNED.filter((path) => !SECRET_FILE.test(basename(path)));
+  return paths.filter((path) => REVIEW_ID.test(readFileSync(join(root, path), 'utf8')));
+}
+
 test('no kit file cites a review ID', () => {
-  // Secret files are never read, not even to scan them.
-  const env = '\\.e' + 'nv';
-  const secret = new RegExp(`(^${env})|(${env}$)|\\.(pem|key)$`, 'i');
-  const paths = ['AGENTS.md', 'README.md', 'CLAUDE.md'];
-  for (const dir of ['.claude', '.githooks', 'tests', 'scripts', 'docs', '.github']) {
-    for (const entry of readdirSync(join(KIT, dir), { recursive: true, withFileTypes: true })) {
-      if (entry.isFile() && !secret.test(entry.name)) paths.push(relative(KIT, join(entry.parentPath, entry.name)));
+  assert.equal(REVIEW_ID_SCANNED.length, 23);
+  // A renamed kit file fails here, so the list is kept current.
+  for (const path of REVIEW_ID_SCANNED) assert.ok(existsSync(join(KIT, path)), `${path} exists`);
+  assert.deepEqual(REVIEW_ID_SCANNED.filter((path) => SECRET_FILE.test(basename(path))), []);
+  assert.deepEqual(reviewIdHits(KIT), []);
+});
+
+test("an adopter's own file never fails the review-ID scan, and a kit rule file still does", () => {
+  // Built in parts, so this file's own text holds no review ID.
+  const probe = `Our robot is R${2}-D${2}.\n`;
+  const dir = mkdtempSync(join(tmpdir(), 'kit-review-id-'));
+  try {
+    for (const path of REVIEW_ID_SCANNED) {
+      mkdirSync(join(dir, dirname(path)), { recursive: true });
+      writeFileSync(join(dir, path), read(path));
     }
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    writeFileSync(join(dir, 'docs/robot.md'), probe);
+    assert.deepEqual(reviewIdHits(dir), []);
+    writeFileSync(join(dir, 'AGENTS.md'), `${read('AGENTS.md')}${probe}`);
+    assert.deepEqual(reviewIdHits(dir), ['AGENTS.md']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
-  assert.ok(paths.length > 20, `only ${paths.length} files`);
-  assert.deepEqual(paths.filter((path) => REVIEW_ID.test(read(path))), []);
 });
