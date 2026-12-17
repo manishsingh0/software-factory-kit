@@ -52,6 +52,15 @@ test('settings.json pre-allows the routine commands of the flow', () => {
   assert.deepEqual([...allow].sort(), [...expected].sort());
 });
 
+// Edit rules cover every built-in tool that edits files. A leading "/"
+// anchors the path at the project folder in project settings.
+test('gap 6: settings.json asks the owner before each edit of a protected path', () => {
+  const ask = JSON.parse(read('.claude/settings.json')).permissions?.ask ?? [];
+  for (const rule of ['Edit(/.githooks/**)', 'Edit(/.github/**)', 'Edit(/docs/project.md)']) {
+    assert.ok(ask.includes(rule), `ask holds ${rule}`);
+  }
+});
+
 test('settings.json keeps .env files unreadable and .env.example readable', () => {
   const deny = JSON.parse(read('.claude/settings.json')).permissions?.deny ?? [];
   for (const tool of ['Read', 'Edit']) {

@@ -24,6 +24,11 @@
       "Bash(sh scripts/check-fast)",
       "Bash(sh scripts/setup.sh)"
     ],
+    "ask": [
+      "Edit(/.githooks/**)",
+      "Edit(/.github/**)",
+      "Edit(/docs/project.md)"
+    ],
     "deny": [
       "Read(.env)",
       "Read(.env.*)",
