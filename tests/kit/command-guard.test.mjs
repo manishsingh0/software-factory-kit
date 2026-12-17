@@ -1264,7 +1264,9 @@ test('gap 3: a git alias for a switch, or a shell alias, is refused', () => {
 
 // The owner's rebase stops on a conflict, before a commit that changes a
 // hook. backend is --merge or --apply. With probe, main and feat share a
-// commit that adds probe.txt, a path no rebase commit touches.
+// commit that adds probe.txt, a path no rebase commit touches, and
+// stash@{0} holds a change to probe.txt and an untracked probe-new.txt. It
+// is made on a clean feat before the rebase, so it holds no other path.
 function stoppedRebase(backend, { probe = false } = {}) {
   const repo = fixture();
   if (probe) {
@@ -1283,6 +1285,11 @@ function stoppedRebase(backend, { probe = false } = {}) {
   inRepo(repo, 'add', 'clash.txt');
   inRepo(repo, 'commit', '-q', '-m', 'Add clash on main');
   inRepo(repo, 'switch', '-q', 'feat');
+  if (probe) {
+    writeFileSync(join(repo, 'probe.txt'), 'stashed\n');
+    writeFileSync(join(repo, 'probe-new.txt'), 'new\n');
+    inRepo(repo, 'stash', 'push', '-q', '-u');
+  }
   const stopped = spawnSync('git', ['rebase', backend, 'main'], { cwd: repo, env: fixtureEnv, encoding: 'utf8' });
   assert.notEqual(stopped.status, 0, 'the rebase stops on a conflict');
   writeFileSync(join(repo, 'clash.txt'), 'both\n');
@@ -1446,18 +1453,19 @@ test('a rebase applies the stash named in an autostash file when it continues, s
   for (const backend of ['--merge', '--apply']) {
     for (const action of ['--continue', '--skip', '--abort']) {
       const repo = stoppedRebase(backend, { probe: true });
-      writeFileSync(join(repo, 'probe.txt'), 'stashed\n');
-      writeFileSync(join(repo, 'probe-new.txt'), 'new\n');
-      inRepo(repo, 'stash', 'push', '-q', '-u', '--', 'probe.txt', 'probe-new.txt');
       assert.equal(readFileSync(join(repo, 'probe.txt'), 'utf8'), 'probe\n');
       assert.ok(!readdirSync(repo).includes('probe-new.txt'));
       const stash = inRepo(repo, 'rev-parse', 'stash@{0}');
+      assert.equal(inRepo(repo, 'diff', '--name-only', `${stash}^1`, stash), 'probe.txt');
+      assert.equal(inRepo(repo, 'ls-tree', '-r', '--name-only', `${stash}^3`), 'probe-new.txt');
       const dir = backend === '--merge' ? 'rebase-merge' : 'rebase-apply';
       writeFileSync(join(repo, '.git', dir, 'autostash'), `${stash}\n`);
       resumeRebase(repo, action);
       const where = `${backend} ${action}`;
       assert.equal(readFileSync(join(repo, 'probe.txt'), 'utf8'), 'stashed\n', where);
       assert.equal(readFileSync(join(repo, 'probe-new.txt'), 'utf8'), 'new\n', where);
+      // git exits 0 even when the stash conflicts, so check for that apart.
+      assert.equal(inRepo(repo, 'ls-files', '--unmerged'), '', where);
     }
   }
 });
