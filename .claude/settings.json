@@ -81,6 +81,11 @@
       "git push *",
       "git ls-remote origin *"
     ],
+    "filesystem": {
+      "denyWrite": [
+        "./.githooks"
+      ]
+    },
     "network": {
       "allowedDomains": [
         "github.com"

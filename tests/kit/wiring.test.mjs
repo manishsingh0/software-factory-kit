@@ -274,6 +274,15 @@ test('gap 5: the sandbox denies key files as it denies .env files', () => {
   }
 });
 
+// No sandboxed command writes .githooks/, so a moved origin/main ref
+// gains nothing. "./" ties the path to the project root, so kit tests may
+// still write .githooks/ in temporary repos. .github/ stays writable:
+// bootstrap edits the CI workflow.
+test('gap 3: the sandbox denies writes to the project .githooks/ only', () => {
+  const sandbox = JSON.parse(read('.claude/settings.json')).sandbox;
+  assert.deepEqual(sandbox.filesystem?.denyWrite, ['./.githooks']);
+});
+
 test('protect-main.sh is not pre-allowed', () => {
   const allow = JSON.parse(read('.claude/settings.json')).permissions?.allow ?? [];
   assert.equal(allow.some((rule) => rule.includes('protect-main')), false);
