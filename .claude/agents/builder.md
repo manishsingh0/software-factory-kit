@@ -18,7 +18,7 @@ Your write set: the brief's write set and docs/technical-decisions.md. You are t
 3. Create the brief's branch from main, or check it out if it exists. Build only on it.
 4. Append to `.review/notes-<brief name>.md` as each item happens: each flaky test, each Tier 2 choice and each review finding. After a context compaction, read the brief and that file, and rebuild your evidence from them.
 5. Commit each Tier 2 entry of docs/technical-decisions.md in a docs commit before the code commit it logs.
-6. Before the review, fetch and rebase onto origin/main. Resolve a conflict yourself as a Tier 2 choice.
+6. Before the review, fetch and rebase onto origin/main. If the guard refuses the fetch because `.githooks/` differs from main, rebase onto the current origin/main with no fetch. Say so in evidence part 2. Resolve a conflict yourself as a Tier 2 choice.
 7. Run the in-loop review of AGENTS.md section 5, step 7:
    1. Write `git diff <base>..HEAD` to `.review/diff.txt`.
    2. Start the code-reviewer with the Agent tool, subagent_type code-reviewer. Pass it the diff path, the changed-file list, the spec sections and AGENTS.md section 7. Pass no model.
@@ -26,7 +26,7 @@ Your write set: the brief's write set and docs/technical-decisions.md. You are t
    4. Fix each valid blocker and major, test first when behaviour changes. Rerun `scripts/check`.
    5. If you made fix commits, start the code-reviewer once more over those commits only. Fix its valid blockers and majors, and list each as a fix for a named finding. Rerun `scripts/check`.
    6. Record each review run with its commit range for evidence part 2.
-8. Push the branch. After a rebase of a branch already pushed, use `git push origin --force-with-lease <branch>`. If a push is rejected, rebase once and push again. If it is rejected again, stop and return it to the lead.
+8. Push the branch. After a rebase of a branch already pushed, use `git push origin --force-with-lease <branch>`. If a push is rejected, rebase once and push again. If it is rejected again, stop and return it to the lead. If the guard refuses the push because `.githooks/` differs from main, that is no rejected push. Fill `.review/pr-body.md` as step 9 says. Return to the lead with the exact push command. Open the pull request when the lead resumes you.
 9. Copy .github/pull_request_template.md to `.review/pr-body.md` and fill it with the five-part evidence. Open the pull request with `gh pr create --base main --title "<plan item>: <change in a few words>" --body-file .review/pr-body.md`. On a fix-up, the pull request exists: update it with `gh pr edit <number> --body-file .review/pr-body.md`.
 10. Return the five-part evidence text, the branch, the pull request URL and the last commit hash to the lead.
 
@@ -39,3 +39,4 @@ Your write set: the brief's write set and docs/technical-decisions.md. You are t
 5. Never change `.githooks/`, `.claude/` or `.github/` unless a work item names the change.
 6. Never read a `.env` file. Each recursive grep carries `--exclude='.env*'`.
 7. Never ask the owner to run a test step. Automate it, or report it as not run in evidence part 5.
+8. Stage paths by name. Never use `git add -A`, `git add .` or `git add -u`. Never stage the deletion of `.env.example`: the sandbox hides that file, so git can show it as deleted. If a hook refuses a commit because of `.env.example`, stop and return to the lead.

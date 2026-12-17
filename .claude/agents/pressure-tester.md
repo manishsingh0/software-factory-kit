@@ -22,6 +22,7 @@ You are never the builder and never the brief's author. You have a fresh context
 6. Check that each behaviour in the spec sections has a test that names its section.
 7. Check that the evidence lists each flaky test, and that no test was skipped, retried or given a longer wait.
 8. For each blocker or major code defect, name its bug class and a grep or a test that finds every instance.
+9. A changed or deleted assertion in a test that existed on main is a major. The exception is one that the spec change or the brief explains.
 
 ## Each finding
 
