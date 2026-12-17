@@ -256,6 +256,15 @@ test('settings.json requires the sandbox as an extra layer', () => {
   }
 });
 
+test('gap 5: the sandbox denies key files as it denies .env files', () => {
+  const files = JSON.parse(read('.claude/settings.json')).sandbox.credentials.files;
+  const denied = files.filter((f) => f.mode === 'deny').map((f) => f.path);
+  for (const name of ['*.pem', '*.key']) {
+    assert.ok(denied.includes(`./${name}`), `sandbox denies ./${name}`);
+    assert.ok(denied.includes(`./**/${name}`), `sandbox denies ./**/${name} at any depth`);
+  }
+});
+
 test('protect-main.sh is not pre-allowed', () => {
   const allow = JSON.parse(read('.claude/settings.json')).permissions?.allow ?? [];
   assert.equal(allow.some((rule) => rule.includes('protect-main')), false);

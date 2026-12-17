@@ -114,6 +114,22 @@
         {
           "path": "./**/.envrc",
           "mode": "deny"
+        },
+        {
+          "path": "./*.pem",
+          "mode": "deny"
+        },
+        {
+          "path": "./**/*.pem",
+          "mode": "deny"
+        },
+        {
+          "path": "./*.key",
+          "mode": "deny"
+        },
+        {
+          "path": "./**/*.key",
+          "mode": "deny"
         }
       ]
     }

@@ -187,6 +187,17 @@ const refused = [
   ['gap 1: git --config-env on an excluded command', 'git --config-env=core.sshCommand=X ls-remote origin main'],
   ['gap 1: a variable set before an excluded git command', `GIT_SSH_COMMAND='touch /tmp/x' git push origin feat`],
   ['gap 1: a variable set through env before an excluded gh command', 'env GH_PAGER=x gh pr view 3'],
+  // Gap 5: key files (*.pem, *.key) are as closed as .env files.
+  ['gap 5: a .pem file', 'cat key.pem'],
+  ['gap 5: a .key file', 'cat id_rsa.key'],
+  ['gap 5: a nested .pem file', 'head certs/server.pem'],
+  ['gap 5: a .key name split by quotes', `cat 'id_rsa.k'ey`],
+  ['gap 5: a .key name split by a backslash', 'cat id_rsa.\\key'],
+  ['gap 5: a .pem body file', 'gh pr create --title x --body-file=key.pem'],
+  ['gap 5: an upper-case .PEM name', 'cat SERVER.PEM'],
+  ['gap 5: a .pem name inside a substitution', 'echo "$(cat key.pem)"'],
+  ['gap 5: a .pem name inside sh -c', `sh -c 'cat certs/key.pem'`],
+  ['gap 5: a .key name ending a command', 'cat ./secrets/app.key; ls'],
   // Gap 2: git pull runs only as a fast-forward of main from origin.
   ['gap 2: a merge-commit pull of a local branch', 'git pull --no-ff --no-edit . feat'],
   ['gap 2: a bare pull', 'git pull'],
@@ -253,6 +264,13 @@ const passed = [
   // Other commands.
   ['ls', 'ls -la'],
   ['the kit tests', 'node --test "tests/kit/*.test.mjs"'],
+  // Gap 5 false positives: code that reads a field named key.
+  ['gap 5: a jq field', 'jq .key data.json'],
+  ['gap 5: a nested jq field', `jq '.data.key' x.json`],
+  ['gap 5: a property in node -e', 'node -e "console.log(obj.key)"'],
+  ['gap 5: a grep pattern for .key', 'grep -n "\\.key" src/app.js'],
+  ['gap 5: a gitignore glob', `grep -n '*.pem' .gitignore`],
+  ['gap 5: a longer name that holds .key', 'cat src/monkey.keys.ts'],
   // Gap 1 false positives.
   ['gap 1: stderr joined to stdout', 'git push origin feature-x 2>&1'],
   ['gap 1: stdout to /dev/null', 'git ls-remote origin main >/dev/null'],
@@ -530,6 +548,12 @@ test('gap 2: a fast-forward pull is refused on a branch other than main', () => 
     assert.equal(r.status, 2, command);
     assert.match(r.stderr, /fast-forward of main.*Instead: run git switch main, then git pull --ff-only/s);
   }
+});
+
+test('gap 5: the key file refusal keeps the commit message advice', () => {
+  const r = runCommand('git commit -m "Ignore server.pem"');
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /key file.*Instead.*git commit -F <file>/s);
 });
 
 test('gap 1: each refusal says why and names the safe route', () => {

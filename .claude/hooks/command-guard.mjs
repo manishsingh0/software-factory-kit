@@ -5,7 +5,7 @@
 //   1. a command that names a .env file other than .env.example, or a file
 //      ending in .env, in its text or after quote removal; a recursive
 //      grep that does not keep .env files out; a search told to read files
-//      git ignores;
+//      git ignores; a command that names a key file (*.pem, *.key);
 //   2. a command that bypasses a git hook, or a git commit or push while the
 //      kit's hooks are off (core.hooksPath is not .githooks);
 //   3. a force push with no branch named, or one to HEAD, @, main, master
@@ -68,6 +68,19 @@ function namesEnvFile(command) {
   }
   return false;
 }
+
+// Class 1, for key files. A private key or certificate (*.pem, *.key) is a
+// secret too. Code often reads a field named key (jq .key, obj.key), so a
+// name counts as a file only when it stands as a whole word, or as the
+// value after an option's "=", and its last path part starts with a
+// letter, a digit or one of _ @ + ~ -, never a dot or a bracket. In the raw
+// text it must follow the start, a space, "=", a quote, < or >, and end
+// the word. After quote removal, the whole word must be such a path.
+const KEY_PATH = '(?:[\\w@+~.-]*\\/)*[\\w@+~-][\\w@+~.-]*\\.(?:pem|key)';
+const KEY_IN_TEXT = new RegExp(`(?:^|[\\s='"<>])${KEY_PATH}(?=$|[\\s'";&|<>)])`, 'i');
+const KEY_WORD = new RegExp(`^(?:-[^=]*=)?${KEY_PATH}$`, 'i');
+
+const namesKeyFile = (text) => KEY_IN_TEXT.test(text);
 
 // Split a command into segments of words, the way a shell would at a first
 // approximation: quotes group, a backslash escapes, and ; & | ( ) newline and
@@ -615,6 +628,7 @@ function gitVerdict(text, agentType, cwd, depth = 0) {
     // The shell removes quotes and backslashes before a program sees a
     // name, so .e'n'v is .env. Check the words as the program gets them.
     if (namesEnvFile(words.join(' '))) return 'env';
+    if (words.some((w) => KEY_WORD.test(w))) return 'key';
     const ex = excluded(words);
     if (ex && runsProgram(ex, words)) return 'runsProgram';
     const pull = ex && pullVerdict(ex, words, dir);
@@ -650,6 +664,10 @@ const MESSAGES = {
     'Instead: name the variable and the committed script that reads it; that script prints only whether the variable is set. ' +
     'To find where code loads the variables, search for dotenv or the variable name. ' +
     "To keep .env files out of a search, add --exclude='.env*'. " +
+    'To mention the file name in a commit message, write the message to a file and use git commit -F <file>.',
+  key:
+    'this command names a key file: a name ending in .pem or .key. A private key or certificate is a secret, so no tool reads, prints or edits one. ' +
+    'Instead: name the variable or setting that points the code at the file. ' +
     'To mention the file name in a commit message, write the message to a file and use git commit -F <file>.',
   hook:
     'this command bypasses a git hook (--no-verify, commit -n, or a change to core.hooksPath). ' +
@@ -708,6 +726,7 @@ const MESSAGES = {
 
 export function verdict(command, agentType, cwd = process.cwd()) {
   if (namesEnvFile(command)) return 'env';
+  if (namesKeyFile(command)) return 'key';
   return gitVerdict(command, agentType, cwd);
 }
 
