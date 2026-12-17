@@ -1298,13 +1298,19 @@ function assertRebaseResume(repo, command, action) {
   const r = runCommand(command, repo);
   assert.equal(r.status, 2, `${command}: ${r.stderr}`);
   const check =
-    action === '--abort'
+    (action === '--abort'
       ? 'First the owner checks that orig-head there is the commit the branch held before the rebase. ' +
-        'They also check that head-name names that branch. git reflog shows both.'
+        'They also check that head-name names that branch. git reflog shows both. '
       : 'First the owner reads what the rebase will apply. ' +
         'In .git/rebase-merge/, that is every line of the todo file, pick and exec (x) lines included. ' +
         'In .git/rebase-apply/, it is each numbered patch, such as 0002, from the number in next to the number in last. ' +
-        'Each todo line must be a commit or a command they expect, and each patch must be a change they expect.';
+        'For each patch, they read the commit named on its first line, with git show, and the diff below that line. ' +
+        'Each todo line must be a commit or a command they expect, and each patch must name a commit and hold a change they expect. ') +
+    (action === '--continue'
+      ? 'git diff --cached must show only changes they expect. ' +
+        'The saved message, in .git/rebase-merge/message or .git/rebase-apply/final-commit, must be one they expect. '
+      : '') +
+    'If either folder holds an autostash file, git stash show -p --include-untracked with the ID in it must show only changes they expect.';
   const message =
     `git rebase ${action} acts on the state a rebase saved in .git/rebase-merge/ or .git/rebase-apply/. ` +
     'A sandboxed command can write that state, so the guard does not read it. ' +
@@ -1326,17 +1332,28 @@ test('gap 3: a rebase under way goes to the owner to continue, skip or abort', (
 
 test('a rebase resume message names what the owner reads in each rebase folder', () => {
   // --merge saves a todo file; --apply saves numbered patches and no todo.
+  // Each check is named for the actions where git acts on that state.
+  const checks = [
+    [/In \.git\/rebase-merge\/, that is every line of the todo file,/, ['--continue', '--skip']],
+    [/In \.git\/rebase-apply\/, it is each numbered patch, [^.]*from the number in next to the number in last\./, ['--continue', '--skip']],
+    [/For each patch, they read the commit named on its first line, with git show, and the diff below that line\./, ['--continue', '--skip']],
+    [/each patch must name a commit and hold a change they expect\./, ['--continue', '--skip']],
+    [/git diff --cached must show only changes they expect\./, ['--continue']],
+    [/The saved message, in \.git\/rebase-merge\/message or \.git\/rebase-apply\/final-commit, must be one they expect\./, ['--continue']],
+    [
+      /If either folder holds an autostash file, git stash show -p --include-untracked with the ID in it must show only changes they expect\./,
+      ['--continue', '--skip', '--abort'],
+    ],
+  ];
   for (const backend of ['--merge', '--apply']) {
     const repo = stoppedRebase(backend);
-    for (const action of ['--continue', '--skip']) {
+    for (const action of ['--continue', '--skip', '--abort']) {
       const r = runCommand(`git rebase ${action}`, repo);
       assert.equal(r.status, 2, `${backend} ${action}: ${r.stderr}`);
-      assert.match(r.stderr, /In \.git\/rebase-merge\/, that is every line of the todo file,/);
-      assert.match(
-        r.stderr,
-        /In \.git\/rebase-apply\/, it is each numbered patch, [^.]*from the number in next to the number in last\./,
-      );
-      assert.match(r.stderr, /each patch must be a change they expect\./);
+      for (const [text, actions] of checks) {
+        if (actions.includes(action)) assert.match(r.stderr, text, `${backend} ${action}`);
+        else assert.doesNotMatch(r.stderr, text, `${backend} ${action}`);
+      }
     }
   }
 });
