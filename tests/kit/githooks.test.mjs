@@ -264,8 +264,8 @@ test('a pushed merge that adds a secret of its own is refused', { skip: SKIP }, 
   assert.equal((r.stdout + r.stderr).includes(fake), false);
 });
 
-// git push runs outside the sandbox, and a sandboxed command can write the
-// repo config, where a textconv driver names a program git log -p runs.
+// git push runs outside the sandbox, and the repo config can name a
+// textconv driver, a program that git log -p runs.
 test('the push-time secret scan runs no textconv program from the repo config', { skip: SKIP }, () => {
   const marker = join(repo, '.review', 'textconv-ran');
   const attributes = join(repo, '.git/info/attributes');
@@ -285,13 +285,25 @@ test('the push-time secret scan runs no textconv program from the repo config', 
 
 // With no origin/main there is nothing to measure from, as on a first
 // publish of a repo with older history, so the commit checks do not run.
-test('with no origin/main, a push runs no commit checks', { skip: SKIP }, () => {
+test('with no origin/main, a push to a new branch skips the commit checks and says so; a later push measures from the branch', { skip: SKIP }, () => {
   const saved = git('rev-parse', 'refs/remotes/origin/main').stdout.trim();
   assert.equal(git('update-ref', '-d', 'refs/remotes/origin/main').status, 0);
   try {
     const commit = commitWithout({ 'docs/old.md': '# Old\n' }, 'B'.repeat(61));
     const r = git('push', '-q', 'origin', `${commit}:refs/heads/older-history`);
     assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /pre-push: no origin\/main and no remote branch to measure from, so the commit checks did not run/);
+    // Once the remote branch exists, the checks measure from it.
+    const index = join(repo, '.review', 'index-older');
+    const ienv = { ...env, GIT_INDEX_FILE: index };
+    const run = (args, input) => spawnSync('git', args, { cwd: repo, env: ienv, input, encoding: 'utf8' }).stdout.trim();
+    run(['read-tree', commit]);
+    run(['update-index', '--add', '--cacheinfo', `100644,${run(['hash-object', '-w', '--stdin'], 'newer\n')},docs/newer.md`]);
+    const next = run(['commit-tree', run(['write-tree']), '-p', commit, '-m', `Add newer notes\n\n${aiLines[0]}`]);
+    rmSync(index, { force: true });
+    const again = git('push', '-q', 'origin', `${next}:refs/heads/older-history`);
+    assert.notEqual(again.status, 0);
+    assert.match(again.stderr, new RegExp(`pre-push: commit ${next.slice(0, 12)} fails the commit-msg check`));
   } finally {
     assert.equal(git('update-ref', 'refs/remotes/origin/main', saved).status, 0);
   }

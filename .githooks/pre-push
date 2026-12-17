@@ -2,8 +2,9 @@
 # Runs before every push. For each pushed branch, in this order:
 #   1. The commit checks, on each commit the push sends that origin/main
 #      lacks: the secret scan, the numbered-copy check and commit-msg.
-#      With no origin/main (a first publish), there is nothing to measure
-#      from, so they do not run; CI scans the full history for secrets.
+#      With no origin/main and no remote branch (a first publish), there is
+#      nothing to measure from, so they do not run, and the hook says so;
+#      CI scans the full history for secrets.
 #   2. For a push to main or master: the docs-only check.
 #
 # 1. git rebase --continue commits with no pre-commit or commit-msg hook,
@@ -30,14 +31,20 @@ hooks=$(dirname "$0")
 # remote branch (remote_sha) holds.
 check_commits() {
   # Only hex IDs and one ref name go in here, so splitting on spaces is safe.
-  git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null || return 0
-  range="$local_sha ^refs/remotes/origin/main"
+  range=$local_sha
+  if git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+    range="$range ^refs/remotes/origin/main"
+  fi
   case "$remote_sha" in
     *[!0]*)
       if git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
         range="$range ^$remote_sha"
       fi;;
   esac
+  if [ "$range" = "$local_sha" ]; then
+    echo "pre-push: no origin/main and no remote branch to measure from, so the commit checks did not run on $remote_ref. CI scans the full history for secrets." >&2
+    return 0
+  fi
   # shellcheck disable=SC2086
   commits=$(git rev-list $range)
   [ -n "$commits" ] || return 0
@@ -45,8 +52,8 @@ check_commits() {
   # The secret scan. --redact keeps a found secret out of the output.
   # gitleaks reads git log -p over the range. A merge shows its diff
   # against its first parent, as pre-merge-commit scans it. No textconv or
-  # external diff program runs: a sandboxed command can name one in the
-  # repo config, and this hook runs outside the sandbox.
+  # external diff program runs: this hook runs outside the sandbox, and the
+  # repo config or attributes can name one.
   if ! command -v gitleaks >/dev/null 2>&1; then
     echo "pre-push: gitleaks is not installed, so the secret scan of the commits this push sends cannot run. Install gitleaks 8.19 or later, then push again." >&2
     exit 1
