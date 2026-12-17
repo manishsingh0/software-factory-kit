@@ -3,7 +3,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -493,6 +493,34 @@ test('gap 4: a body file hidden by brace or tilde expansion is refused', () => {
   }
   const r = runCommand('gh pr create --base main --title "Fix {x} [y]? (z) ~" --body-file .review/pr-body.md', repo);
   assert.equal(r.status, 0, r.stderr);
+});
+
+// Fix for review finding R1-M1: any letter may come before F in a cluster.
+test('gap 4: a body file after an unknown letter in a short cluster is refused', () => {
+  const repo = fixture();
+  pushedBranch(repo, 'feat');
+  for (const command of ['gh pr create --title x -eF /etc/passwd', 'gh pr edit 3 -xF/etc/passwd', 'gh pr create --title x -zT /etc/passwd']) {
+    assert.equal(runCommand(command, repo).status, 2, command);
+  }
+});
+
+// Fix for review finding R1-M2: a hard link is a regular file whose path
+// lies under .review/, but its data is another file's.
+test('gap 4: a hard link under .review/ is refused', () => {
+  const repo = fixture();
+  pushedBranch(repo, 'feat');
+  linkSync(outside, join(repo, '.review/hard.md'));
+  assert.equal(runCommand('gh pr create --title x --body-file .review/hard.md', repo).status, 2);
+});
+
+// Fix for review finding R1-M3: with --delete-branch, gh checks out the
+// base branch and pulls, outside the sandbox, so the hooks in .githooks/ run.
+test('gap 3: gh pr merge --delete-branch is refused', () => {
+  for (const command of ['gh pr merge 12 --merge -d', 'gh pr merge 12 --merge --delete-branch', 'gh pr merge 12 --delete-branch=true', 'gh pr merge 12 -md']) {
+    const r = runAs('lead', command);
+    assert.equal(r.status, 2, command);
+    assert.match(r.stderr, /--delete-branch.*Instead/s, command);
+  }
 });
 
 test('gap 4: a .env name hidden by quotes or a backslash is refused as a body file', () => {

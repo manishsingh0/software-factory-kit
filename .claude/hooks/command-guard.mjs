@@ -24,7 +24,8 @@
 //      folder, and any body file on gh pr merge;
 //   9. git fetch, pull, push or ls-remote while .githooks/ differs from
 //      where HEAD left origin/main; a git fetch that names a refspec or a
-//      repository other than origin; gh pr create before HEAD is pushed.
+//      repository other than origin; gh pr create before HEAD is pushed;
+//      gh pr merge --delete-branch.
 // It reads the command text only, never a script the command runs, so a
 // committed script may still load .env or set core.hooksPath.
 // Node built-ins only. Exit 2 blocks the call and hands stderr to Claude Code.
@@ -670,10 +671,11 @@ function prUnpushedVerdict(ex, dir) {
 // folder, where the builder writes the pull request body. --template reads
 // a file into the body too. gh pr merge posts no file at all.
 // gh takes a short option's value from the rest of the word (-Fx, -F=x) or
-// from the next word, and a cluster such as -dF holds flags first.
+// from the next word, and a cluster such as -dF holds flags first. Any
+// letter may come before F, so a cluster that holds F always names a file
+// (fail closed: -tFix, a title, is read as the file "ix" and refused).
 const BODY_LONG = { create: ['--body-file', '--template'], edit: ['--body-file'], merge: ['--body-file'] };
 const BODY_SHORT = { create: 'FT', edit: 'F', merge: 'F' };
-const FLAG_SHORT = { create: 'dfw', edit: '', merge: 'dmrs' };
 
 function bodyFiles(ex) {
   const files = [];
@@ -685,13 +687,10 @@ function bodyFiles(ex) {
     if (long) {
       files.push(w === long ? args[(j += 1)] ?? '' : w.slice(long.length + 1));
     } else if (/^-[A-Za-z]/.test(w)) {
-      for (let k = 1; k < w.length; k += 1) {
-        if (BODY_SHORT[sub].includes(w[k])) {
-          const rest = w.slice(k + 1).replace(/^=/, '');
-          files.push(rest !== '' ? rest : args[(j += 1)] ?? '');
-          break;
-        }
-        if (!FLAG_SHORT[sub].includes(w[k])) break;
+      const k = [...w].findIndex((c, at) => at > 0 && BODY_SHORT[sub].includes(c));
+      if (k > 0) {
+        const rest = w.slice(k + 1).replace(/^=/, '');
+        files.push(rest !== '' ? rest : args[(j += 1)] ?? '');
       }
     }
   }
@@ -709,11 +708,20 @@ function underReview(file, dir) {
     const review = join(realpathSync(top.stdout.trim()), '.review');
     if (!lstatSync(review).isDirectory()) return false;
     const path = resolve(dir, file);
-    if (!lstatSync(path).isFile()) return false;
+    const st = lstatSync(path);
+    // A hard link (nlink > 1) shares its data with a file elsewhere.
+    if (!st.isFile() || st.nlink !== 1) return false;
     return realpathSync(path).startsWith(review + sep);
   } catch {
     return false;
   }
+}
+
+// Class 9. gh pr merge --delete-branch makes gh check out the base branch
+// and pull, outside the sandbox, so git runs the hooks in .githooks/.
+function mergeDeletesBranch(ex) {
+  if (ex.tool !== 'gh' || ex.sub !== 'merge') return false;
+  return ex.args.some((w) => w === '--delete-branch' || w.startsWith('--delete-branch=') || (/^-[A-Za-z]+$/.test(w) && w.includes('d')));
 }
 
 function bodyFileVerdict(ex, dir) {
@@ -742,6 +750,7 @@ function gitVerdict(text, agentType, cwd, depth = 0) {
     if (pull) return pull;
     const body = ex && bodyFileVerdict(ex, dir);
     if (body) return body;
+    if (ex && mergeDeletesBranch(ex)) return 'mergeDelete';
     const fetch = ex && fetchVerdict(ex);
     if (fetch) return fetch;
     const unpushed = ex && prUnpushedVerdict(ex, dir);
@@ -835,6 +844,9 @@ const MESSAGES = {
   bodyFile:
     "gh pr create and gh pr edit post a body file to GitHub from outside the sandbox, so the file must be a regular file under this repository's .review/ folder: no symlink, no -, no path outside it. " +
     'Instead: write the body to .review/pr-body.md and pass --body-file .review/pr-body.md.',
+  mergeDelete:
+    'gh pr merge --delete-branch (-d) checks out the base branch and pulls outside the sandbox, so git would run the hooks in .githooks/. ' +
+    'Instead: merge with gh pr merge <number> --merge, then run git switch main and git pull --ff-only.',
   mergeBody:
     'gh pr merge posts no file (--body-file or -F). Instead: merge with gh pr merge <number> --merge, with no body file.',
   pull:
