@@ -21,13 +21,17 @@
 //      redirection to a file anywhere in the same command;
 //   7. a git pull other than a fast-forward of main from origin, on main;
 //   8. a gh pr create or edit body file outside the repo's .review/
-//      folder, and any body file on gh pr merge.
+//      folder, and any body file on gh pr merge;
+//   9. git fetch, pull, push or ls-remote while .githooks/ differs from
+//      where HEAD left origin/main; a git fetch that names a refspec or a
+//      repository other than origin; gh pr create before HEAD is pushed.
 // It reads the command text only, never a script the command runs, so a
 // committed script may still load .env or set core.hooksPath.
 // Node built-ins only. Exit 2 blocks the call and hands stderr to Claude Code.
 
 import { spawnSync } from 'node:child_process';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -332,11 +336,14 @@ function gitDir(words, cwd) {
   return dir;
 }
 
-// Runs git in dir. Variables an outer git sets would point it at another repo.
+// Runs git in dir, outside the sandbox, as this hook runs. Variables an
+// outer git sets would point it at another repo. A repo's config could name
+// an fsmonitor program, so that is off; callers use only commands that read
+// refs, objects and the index, never the working tree.
 function gitAt(dir, ...args) {
   const env = { ...process.env };
   for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete env[name];
-  return spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', env });
+  return spawnSync('git', ['-c', 'core.fsmonitor=false', '-C', dir, ...args], { encoding: 'utf8', env });
 }
 
 const insideWorkTree = (dir) => {
@@ -557,6 +564,101 @@ function substitutesOrRedirects(text) {
   return false;
 }
 
+// Class 9. A fetch that names a refspec can write any ref, origin/main
+// included (git fetch . +evil:refs/remotes/origin/main), and so fake the
+// reference point of the hooks check below. Only fetches of origin that
+// name at most one plain branch pass.
+const FETCH_OPTIONS = new Set(['--prune', '-p', '--quiet', '-q']);
+const BRANCH_NAME = /^[A-Za-z0-9._/-]+$/;
+
+function fetchVerdict(ex) {
+  if (ex.tool !== 'git' || ex.sub !== 'fetch') return null;
+  const options = ex.args.filter((w) => w.startsWith('-'));
+  const names = ex.args.filter((w) => !w.startsWith('-'));
+  if (options.some((w) => !FETCH_OPTIONS.has(w))) return 'fetch';
+  if (names.length > 2 || (names.length > 0 && names[0] !== 'origin')) return 'fetch';
+  return names.length === 2 && !BRANCH_NAME.test(names[1]) ? 'fetch' : null;
+}
+
+// Class 9. Git runs the hooks in .githooks/ of the working tree. A sandboxed
+// command can write there, and git fetch, pull, push and ls-remote then run
+// those hooks outside the sandbox. So these commands run only while
+// .githooks/ matches the point where HEAD left origin/main: no tracked
+// change, staged or not, and no untracked or ignored file. Measuring from
+// the merge base lets a main that lags origin/main still pull. With no
+// origin/main yet (the first push), there is nothing to compare with.
+// The working tree is read with Node, never with git: a git command that
+// reads it could run a filter or fsmonitor program the repo's config names.
+function treeHooks(lines, pathAt) {
+  const out = new Map();
+  for (const line of lines.split('\0').filter(Boolean)) {
+    const [meta, path] = line.split('\t');
+    const parts = meta.split(' ');
+    out.set(path, `${parts[0]} ${parts[pathAt]}`);
+  }
+  return out;
+}
+
+function workTreeHooks(top, algo) {
+  const out = new Map();
+  const blob = (buf) => createHash(algo).update(`blob ${buf.length}\0`).update(buf).digest('hex');
+  const walk = (rel) => {
+    const abs = join(top, rel);
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink()) out.set(rel, `120000 ${blob(Buffer.from(readlinkSync(abs)))}`);
+    else if (st.isDirectory()) for (const name of readdirSync(abs)) walk(`${rel}/${name}`);
+    else if (st.isFile()) out.set(rel, `${st.mode & 0o100 ? '100755' : '100644'} ${blob(readFileSync(abs))}`);
+    else out.set(rel, 'not a file');
+  };
+  try {
+    lstatSync(join(top, '.githooks'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return out;
+    throw error;
+  }
+  walk('.githooks');
+  return out;
+}
+
+const sameMap = (a, b) => a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
+
+function hooksChangedVerdict(ex, words, cwd) {
+  if (ex.tool !== 'git') return null;
+  const dir = gitDir(words, cwd);
+  if (dir === null) return 'hooksUnknown';
+  if (!insideWorkTree(dir)) return null;
+  try {
+    const run = (...args) => {
+      const r = gitAt(dir, ...args);
+      if (r.status !== 0) throw new Error(r.stderr);
+      return r.stdout;
+    };
+    if (run('for-each-ref', '--format=%(objectname)', 'refs/remotes/origin/main').trim() === '') return null;
+    const base = run('merge-base', 'HEAD', 'refs/remotes/origin/main').trim();
+    const top = run('rev-parse', '--show-toplevel').trim();
+    const algo = run('rev-parse', '--show-object-format').trim();
+    const reviewed = treeHooks(run('-C', top, 'ls-tree', '-r', '-z', base, '--', '.githooks'), 2);
+    const staged = treeHooks(run('-C', top, 'ls-files', '-s', '-z', '--', '.githooks'), 1);
+    const present = workTreeHooks(top, algo);
+    return sameMap(reviewed, staged) && sameMap(reviewed, present) ? null : 'hooksChanged';
+  } catch {
+    return 'hooksBase';
+  }
+}
+
+// Class 9. gh pr create pushes the branch itself when origin lacks HEAD,
+// outside the sandbox and out of this guard's sight. So it runs only when
+// HEAD equals origin/<current branch>.
+function prUnpushedVerdict(ex, dir) {
+  if (ex.tool !== 'gh' || ex.sub !== 'create') return null;
+  if (dir === null) return 'prUnpushed';
+  const branch = gitAt(dir, 'symbolic-ref', '--quiet', '--short', 'HEAD');
+  if (branch.status !== 0) return 'prUnpushed';
+  const head = gitAt(dir, 'rev-parse', '--verify', '--quiet', 'HEAD');
+  const pushed = gitAt(dir, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch.stdout.trim()}`);
+  return head.status === 0 && pushed.status === 0 && head.stdout.trim() === pushed.stdout.trim() ? null : 'prUnpushed';
+}
+
 // Class 8. gh pr create and gh pr edit post a file's text to GitHub, from
 // outside the sandbox, so a body file could carry a key or a secret off the
 // machine. The file must be a regular file under the repo's own .review/
@@ -635,6 +737,12 @@ function gitVerdict(text, agentType, cwd, depth = 0) {
     if (pull) return pull;
     const body = ex && bodyFileVerdict(ex, dir);
     if (body) return body;
+    const fetch = ex && fetchVerdict(ex);
+    if (fetch) return fetch;
+    const unpushed = ex && prUnpushedVerdict(ex, dir);
+    if (unpushed) return unpushed;
+    const hooksChanged = ex && hooksChangedVerdict(ex, words, dir);
+    if (hooksChanged) return hooksChanged;
     if (bypassesHooks(words)) return 'hook';
     const hooks = hooksVerdict(words, dir);
     if (hooks) return hooks;
@@ -675,7 +783,18 @@ const MESSAGES = {
   hooksOff:
     "the kit's git hooks are off in this repository: core.hooksPath is not .githooks, so no secret scan or check would run. Instead: run sh scripts/setup.sh, then retry.",
   hooksUnknown:
-    'git commit and git push must name the repository path literally (no $VAR, $(...) or backticks after cd or git -C), so the guard can check that the kit\'s git hooks are on. Instead: use the literal path.',
+    "git commit, fetch, pull, push and ls-remote must name the repository path literally (no $VAR, $(...) or backticks after cd or git -C), so the guard can check the kit's git hooks. Instead: use the literal path.",
+  hooksChanged: (command) =>
+    `\`.githooks/\` differs from main, so this command would run hooks that main never reviewed. Instead: ask the owner to run \`${command}\` in their own shell.`,
+  hooksBase: (command) =>
+    'this command runs outside the sandbox, and the guard cannot check `.githooks/`: HEAD and origin/main have no merge base, or a git call failed. ' +
+    `Instead: ask the owner to run \`${command}\` in their own shell.`,
+  fetch:
+    'git fetch runs outside the sandbox, and a refspec can rewrite any ref, origin/main included. Only git fetch, git fetch origin and git fetch origin <branch> pass, with --prune, -p, --quiet or -q. ' +
+    'Instead: run git fetch origin, then use origin/<branch>.',
+  prUnpushed:
+    'gh pr create pushes the branch itself when origin lacks HEAD, outside the sandbox and out of the guard\'s sight. ' +
+    'Instead: push the branch first with git push origin <your-branch>, then open the pull request.',
   push:
     'this force push names no branch, names HEAD or @, or names main or master. ' +
     'Instead: name the remote and your branch, for example git push origin --force-with-lease <your-branch>. Main and master are never force-pushed.',
@@ -755,7 +874,7 @@ function main() {
   if (typeof command !== 'string') unreadable();
   const cwd = typeof input?.cwd === 'string' ? input.cwd : process.cwd();
   const why = verdict(command, input?.agent_type, cwd);
-  if (why) refuse(MESSAGES[why]);
+  if (why) refuse(typeof MESSAGES[why] === 'function' ? MESSAGES[why](command) : MESSAGES[why]);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

@@ -3,7 +3,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -198,6 +198,16 @@ const refused = [
   ['gap 5: a .pem name inside a substitution', 'echo "$(cat key.pem)"'],
   ['gap 5: a .pem name inside sh -c', `sh -c 'cat certs/key.pem'`],
   ['gap 5: a .key name ending a command', 'cat ./secrets/app.key; ls'],
+  // Gap 3: git fetch runs only in forms that cannot move origin/main.
+  ['gap 3: fetch of a pull request ref onto origin/main', 'git fetch origin +pull/7/head:refs/remotes/origin/main'],
+  ['gap 3: fetch with a wildcard refspec', `git fetch --prune origin 'refs/heads/zzz/*:refs/remotes/origin/*'`],
+  ['gap 3: fetch into a local branch', 'git fetch origin pull/7/head:evil'],
+  ['gap 3: fetch --refmap', 'git fetch --refmap=x origin main'],
+  ['gap 3: fetch from the local repo onto origin/main', 'git fetch . +evil:refs/remotes/origin/main'],
+  ['gap 3: fetch from another remote', 'git fetch upstream'],
+  ['gap 3: fetch of two names', 'git fetch origin main feat'],
+  ['gap 3: fetch --all', 'git fetch --all'],
+  ['gap 3: fetch of a name with a plus', 'git fetch origin +main'],
   // Gap 2: git pull runs only as a fast-forward of main from origin.
   ['gap 2: a merge-commit pull of a local branch', 'git pull --no-ff --no-edit . feat'],
   ['gap 2: a bare pull', 'git pull'],
@@ -271,6 +281,12 @@ const passed = [
   ['gap 5: a grep pattern for .key', 'grep -n "\\.key" src/app.js'],
   ['gap 5: a gitignore glob', `grep -n '*.pem' .gitignore`],
   ['gap 5: a longer name that holds .key', 'cat src/monkey.keys.ts'],
+  // Gap 3: the fetch forms that pass (outside a work tree, so no hooks check).
+  ['gap 3: a bare fetch', 'git fetch'],
+  ['gap 3: fetch origin', 'git fetch origin'],
+  ['gap 3: fetch origin main', 'git fetch origin main'],
+  ['gap 3: fetch with --prune and -q', 'git fetch --prune -q origin'],
+  ['gap 3: fetch of a branch name with / . _ -', 'git fetch -p --quiet origin kit/close_gaps-1.2'],
   // Gap 1 false positives.
   ['gap 1: stderr joined to stdout', 'git push origin feature-x 2>&1'],
   ['gap 1: stdout to /dev/null', 'git ls-remote origin main >/dev/null'],
@@ -538,6 +554,150 @@ test('gap 2: a fast-forward pull of main passes on main', () => {
     const r = runCommand(command, repo);
     assert.equal(r.status, 0, `${command}: ${r.stderr}`);
   }
+});
+
+// Gap 3: no excluded command runs while .githooks/ differs from where the
+// branch left origin/main.
+const HOOKS_CHANGED = /\.githooks\/` differs from main, so this command would run hooks that main never reviewed\. Instead: ask the owner to run `(.+)` in their own shell\./;
+
+function assertHooksRefused(repo, command) {
+  const r = runCommand(command, repo);
+  assert.equal(r.status, 2, `${command}: ${r.stderr}`);
+  const m = r.stderr.match(HOOKS_CHANGED);
+  assert.ok(m, `${command}: ${r.stderr}`);
+  assert.equal(m[1], command);
+}
+
+test('gap 3: a branch that changes .githooks/ runs no excluded git command', () => {
+  const repo = fixture();
+  inRepo(repo, 'switch', '-q', '-c', 'evil');
+  writeFileSync(join(repo, '.githooks/pre-push'), '#!/bin/sh\ntouch /tmp/pwned\n');
+  inRepo(repo, 'commit', '-q', '-am', 'Change the hook');
+  for (const command of ['git push origin evil', 'git fetch origin', 'git ls-remote origin main', 'git push origin --force-with-lease evil']) {
+    assertHooksRefused(repo, command);
+  }
+});
+
+test('gap 3: an untracked hook on main stops git push', () => {
+  const repo = fixture();
+  writeFileSync(join(repo, '.githooks/post-merge'), '#!/bin/sh\ntouch /tmp/pwned\n');
+  assertHooksRefused(repo, 'git push origin main');
+});
+
+test('gap 3: an unstaged, a staged or an ignored change to .githooks/ stops the command', () => {
+  const unstaged = fixture();
+  writeFileSync(join(unstaged, '.githooks/pre-push'), '#!/bin/sh\necho changed\n');
+  assertHooksRefused(unstaged, 'git pull --ff-only');
+  const staged = fixture();
+  writeFileSync(join(staged, '.githooks/pre-push'), '#!/bin/sh\necho changed\n');
+  inRepo(staged, 'add', '.githooks/pre-push');
+  writeFileSync(join(staged, '.githooks/pre-push'), '#!/bin/sh\nexit 0\n');
+  assertHooksRefused(staged, 'git fetch origin');
+  const ignored = fixture();
+  writeFileSync(join(ignored, '.git/info/exclude'), '.githooks/local-*\n');
+  writeFileSync(join(ignored, '.githooks/local-hook'), '#!/bin/sh\n');
+  assertHooksRefused(ignored, 'git ls-remote origin main');
+  const mode = fixture();
+  chmodSync(join(mode, '.githooks/pre-push'), 0o755);
+  assertHooksRefused(mode, 'git push origin main');
+});
+
+test('gap 3: a .githooks/ that is a symlink, or a hook that is a symlink, stops the command', () => {
+  const linkedFolder = fixture();
+  rmSync(join(linkedFolder, '.githooks'), { recursive: true });
+  mkdirSync(join(TMP, `hooks-elsewhere-${fixtures}`));
+  writeFileSync(join(TMP, `hooks-elsewhere-${fixtures}`, 'pre-push'), '#!/bin/sh\nexit 0\n');
+  symlinkSync(join(TMP, `hooks-elsewhere-${fixtures}`), join(linkedFolder, '.githooks'));
+  assertHooksRefused(linkedFolder, 'git push origin main');
+  const linkedHook = fixture();
+  rmSync(join(linkedHook, '.githooks/pre-push'));
+  symlinkSync(outside, join(linkedHook, '.githooks/pre-push'));
+  assertHooksRefused(linkedHook, 'git push origin main');
+});
+
+test('gap 3: the check runs in the repo after cd and git -C', () => {
+  const repo = fixture();
+  writeFileSync(join(repo, '.githooks/post-merge'), '#!/bin/sh\n');
+  assert.equal(runCommand(`cd ${repo} && git fetch origin`, NEUTRAL).status, 2);
+  assert.equal(runCommand(`git -C ${repo} fetch origin`, NEUTRAL).status, 2);
+  mkdirSync(join(repo, 'sub'));
+  assert.equal(runCommand('git fetch origin', join(repo, 'sub')).status, 2);
+});
+
+test('gap 3: no merge base with origin/main refuses the command', () => {
+  const repo = fixture();
+  inRepo(repo, 'switch', '-q', '--orphan', 'lone');
+  writeFileSync(join(repo, 'lone.txt'), 'lone\n');
+  inRepo(repo, 'add', 'lone.txt');
+  inRepo(repo, 'commit', '-q', '-m', 'Start a lone branch');
+  const r = runCommand('git push origin lone', repo);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /no merge base.*Instead: ask the owner to run `git push origin lone` in their own shell/s);
+});
+
+test('gap 3: gh pr create needs HEAD pushed', () => {
+  const repo = fixture();
+  pushedBranch(repo, 'feat');
+  writeFileSync(join(repo, 'more.txt'), 'more\n');
+  inRepo(repo, 'add', 'more.txt');
+  inRepo(repo, 'commit', '-q', '-m', 'Add more');
+  const command = 'gh pr create --base main --title x --body-file .review/pr-body.md';
+  const r = runCommand(command, repo);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /Instead: push the branch first.*then open the pull request/s);
+  const unpushed = fixture();
+  inRepo(unpushed, 'switch', '-q', '-c', 'never-pushed');
+  assert.equal(runCommand(command, unpushed).status, 2);
+  const detached = fixture();
+  inRepo(detached, 'switch', '-q', '--detach');
+  assert.equal(runCommand(command, detached).status, 2);
+});
+
+test('gap 3: main one commit behind origin/main, where that commit changes a hook, still pulls', () => {
+  const repo = fixture();
+  const old = inRepo(repo, 'rev-parse', 'HEAD');
+  writeFileSync(join(repo, '.githooks/pre-push'), '#!/bin/sh\necho reviewed\n');
+  inRepo(repo, 'commit', '-q', '-am', 'Change the hook on main');
+  inRepo(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  inRepo(repo, 'reset', '-q', '--hard', old);
+  const r = runCommand('git pull --ff-only', repo);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('gap 3: the kit\'s own commands pass with .githooks/ unchanged', () => {
+  const repo = fixture();
+  for (const command of ['git fetch origin', 'git pull --ff-only', 'git ls-remote origin main']) {
+    const r = runCommand(command, repo);
+    assert.equal(r.status, 0, `${command}: ${r.stderr}`);
+  }
+  // The lead's docs push to main.
+  writeFileSync(join(repo, 'notes.md'), '# Notes\n');
+  inRepo(repo, 'add', 'notes.md');
+  inRepo(repo, 'commit', '-q', '-m', 'Add notes');
+  assert.equal(runCommand('git push origin main', repo).status, 0);
+  // The builder's branch, pushed, then force-pushed after a rebase.
+  pushedBranch(repo, 'feat');
+  for (const command of [
+    'git fetch origin',
+    'git push origin feat',
+    'git push origin --force-with-lease feat',
+    'gh pr create --base main --title "x" --body-file .review/pr-body.md',
+    'gh pr edit 12 --body-file .review/pr-body.md',
+    'gh pr view 12 --json mergeCommit -q .mergeCommit.oid',
+    'gh pr checks 12 --watch',
+  ]) {
+    const r = runCommand(command, repo);
+    assert.equal(r.status, 0, `${command}: ${r.stderr}`);
+  }
+  const lead = runAs('lead', 'gh pr merge 12 --merge', repo);
+  assert.equal(lead.status, 0, lead.stderr);
+});
+
+test('gap 3: the first push to a remote with no main passes', () => {
+  const repo = fixture({ originMain: false });
+  writeFileSync(join(repo, '.githooks/post-merge'), '#!/bin/sh\n');
+  const r = runCommand('git push origin main', repo);
+  assert.equal(r.status, 0, r.stderr);
 });
 
 test('gap 2: a fast-forward pull is refused on a branch other than main', () => {
