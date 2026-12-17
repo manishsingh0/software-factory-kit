@@ -1,5 +1,18 @@
 #!/bin/sh
-# Code reaches main only by merging a pull request, after review and green
+# Runs before every push. For each pushed branch, in this order:
+#   1. The commit checks, on each commit the push sends that origin/main
+#      lacks: the secret scan, the numbered-copy check and commit-msg.
+#   2. For a push to main or master: the docs-only check.
+#
+# 1. git rebase --continue commits with no pre-commit or commit-msg hook,
+# and so do the commits it replays, git commit-tree, cherry-pick and a
+# rebase start. A hook cannot tell those commits apart, so the push checks
+# them all. git push runs outside the sandbox, so this hook runs only
+# .githooks/ files, gitleaks, git and POSIX tools, never scripts/ or
+# tests/: scripts/check-fast does not run here. CI runs the tests on each
+# pull request.
+#
+# 2. Code reaches main only by merging a pull request, after review and green
 # CI. A local merge pushed straight to main would skip all of that, so this
 # hook refuses a push to main or master that changes any path outside the
 # docs-only set pre-commit uses: Markdown under docs/, AGENTS.md, CLAUDE.md
@@ -9,7 +22,72 @@
 # gh pr merge merges on the server and runs no local hook.
 set -eu
 
+hooks=$(dirname "$0")
+
+# Checks each commit that local_sha holds and neither origin/main nor the
+# remote branch (remote_sha) holds.
+check_commits() {
+  # Only hex IDs and one ref name go in here, so splitting on spaces is safe.
+  range=$local_sha
+  if git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+    range="$range ^refs/remotes/origin/main"
+  fi
+  case "$remote_sha" in
+    *[!0]*)
+      if git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+        range="$range ^$remote_sha"
+      fi;;
+  esac
+  # shellcheck disable=SC2086
+  commits=$(git rev-list $range)
+  [ -n "$commits" ] || return 0
+
+  # The secret scan. --redact keeps a found secret out of the output.
+  if ! command -v gitleaks >/dev/null 2>&1; then
+    echo "pre-push: gitleaks is not installed, so the secret scan of the commits this push sends cannot run. Install gitleaks 8.19 or later, then push again." >&2
+    exit 1
+  fi
+  if ! gitleaks git --log-opts="$range" --redact --no-banner --log-level warn .; then
+    echo "pre-push: the secret scan of the commits this push sends failed: gitleaks found a secret, or could not run (it needs 8.19 or later). A commit made with no hooks, such as by git rebase --continue, had no scan. Remove the secret from those commits, rotate it if it was real, and push again." >&2
+    exit 1
+  fi
+
+  # The numbered-copy check, on each path a commit adds or changes. A
+  # merge counts against its first parent, as pre-merge-commit sees it.
+  # shellcheck disable=SC2086
+  if ! paths=$(git -c core.quotePath=false log --no-renames --diff-merges=first-parent --diff-filter=d --name-only --format= $range); then
+    echo "pre-push: could not read the paths of the commits this push sends. Fix the git error above, then push again." >&2
+    exit 1
+  fi
+  set +e
+  copies=$(printf '%s\n' "$paths" | grep -E ' [0-9]+(\.[^/]*)?(/|$)')
+  found=$?
+  set -e
+  if [ "$found" -gt 1 ]; then
+    echo "pre-push: the numbered-copy check could not run grep. Fix it, then push again." >&2
+    exit 1
+  fi
+  if [ "$found" -eq 0 ]; then
+    echo "pre-push: a commit this push sends adds a path that looks like a numbered copy (a space and a number, as in \"index 2.html\"). A commit made with no hooks, such as by git rebase --continue, had no copy check. Remove the path from those commits, then push again:" >&2
+    printf '%s\n' "$copies" | sort -u >&2
+    exit 1
+  fi
+
+  # commit-msg, on each commit's message. It reads the message once, from
+  # its first argument, so /dev/stdin needs no temporary file.
+  for commit in $commits; do
+    text=$(git log -1 --format=%B "$commit")
+    if ! printf '%s\n' "$text" | "$hooks/commit-msg" /dev/stdin; then
+      echo "pre-push: commit $(printf '%.12s' "$commit") fails the commit-msg check above. A commit made with no hooks, such as by git rebase --continue, had no message check. Rewrite its message, then push again." >&2
+      exit 1
+    fi
+  done
+}
+
 while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$local_sha" in
+    *[!0]*) check_commits;;
+  esac
   case "$remote_ref" in
     refs/heads/main|refs/heads/master) ;;
     *) continue;;
