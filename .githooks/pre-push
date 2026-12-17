@@ -2,6 +2,8 @@
 # Runs before every push. For each pushed branch, in this order:
 #   1. The commit checks, on each commit the push sends that origin/main
 #      lacks: the secret scan, the numbered-copy check and commit-msg.
+#      With no origin/main (a first publish), there is nothing to measure
+#      from, so they do not run; CI scans the full history for secrets.
 #   2. For a push to main or master: the docs-only check.
 #
 # 1. git rebase --continue commits with no pre-commit or commit-msg hook,
@@ -28,10 +30,8 @@ hooks=$(dirname "$0")
 # remote branch (remote_sha) holds.
 check_commits() {
   # Only hex IDs and one ref name go in here, so splitting on spaces is safe.
-  range=$local_sha
-  if git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
-    range="$range ^refs/remotes/origin/main"
-  fi
+  git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null || return 0
+  range="$local_sha ^refs/remotes/origin/main"
   case "$remote_sha" in
     *[!0]*)
       if git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
@@ -43,11 +43,15 @@ check_commits() {
   [ -n "$commits" ] || return 0
 
   # The secret scan. --redact keeps a found secret out of the output.
+  # gitleaks reads git log -p over the range. A merge shows its diff
+  # against its first parent, as pre-merge-commit scans it. No textconv or
+  # external diff program runs: a sandboxed command can name one in the
+  # repo config, and this hook runs outside the sandbox.
   if ! command -v gitleaks >/dev/null 2>&1; then
     echo "pre-push: gitleaks is not installed, so the secret scan of the commits this push sends cannot run. Install gitleaks 8.19 or later, then push again." >&2
     exit 1
   fi
-  if ! gitleaks git --log-opts="$range" --redact --no-banner --log-level warn .; then
+  if ! gitleaks git --log-opts="--diff-merges=first-parent --no-textconv --no-ext-diff $range" --redact --no-banner --log-level warn .; then
     echo "pre-push: the secret scan of the commits this push sends failed: gitleaks found a secret, or could not run (it needs 8.19 or later). A commit made with no hooks, such as by git rebase --continue, had no scan. Remove the secret from those commits, rotate it if it was real, and push again." >&2
     exit 1
   fi

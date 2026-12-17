@@ -210,8 +210,9 @@ test('the same code pushed to a feature branch passes', { skip: SKIP }, () => {
 // so do the commits it replays, git commit-tree, cherry-pick and a rebase
 // start. So pre-push checks each commit a push sends that origin/main
 // lacks. commitWithout builds such a commit on HEAD, in a temporary index,
-// and returns its ID; the cases push it to a branch of its own.
-function commitWithout(files, message) {
+// and returns its ID; the cases push it to a branch of its own. Each ID in
+// also is one more parent, which makes the commit a merge.
+function commitWithout(files, message, also = []) {
   const index = join(repo, '.review', `index-${randomBytes(4).toString('hex')}`);
   const run = (args, input) => {
     const r = spawnSync('git', args, { cwd: repo, env: { ...env, GIT_INDEX_FILE: index }, input, encoding: 'utf8' });
@@ -224,7 +225,7 @@ function commitWithout(files, message) {
       const blob = run(['hash-object', '-w', '--stdin'], text);
       run(['update-index', '--add', '--cacheinfo', `100644,${blob},${path}`]);
     }
-    return run(['commit-tree', run(['write-tree']), '-p', 'HEAD', '-m', message]);
+    return run(['commit-tree', run(['write-tree']), '-p', 'HEAD', ...also.flatMap((p) => ['-p', p]), '-m', message]);
   } finally {
     rmSync(index, { force: true });
   }
@@ -250,6 +251,52 @@ test('a pushed commit that no commit hook checked is refused when it holds a sec
   assert.equal((r.stdout + r.stderr).includes(fake), false);
 });
 
+// git log -p shows no diff for a merge unless told to, so a secret that a
+// merge adds in its own tree needs the scan to read merges too.
+test('a pushed merge that adds a secret of its own is refused', { skip: SKIP }, () => {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  const fake = ['gh', 'p_'].join('') + [...randomBytes(36)].map((b) => alphabet[b % alphabet.length]).join('');
+  const side = commitWithout({ 'docs/side.md': '# Side\n' }, 'Add side notes');
+  const merge = commitWithout({ 'docs/side.md': '# Side\n', 'src/merged.js': `export const token = '${fake}';\n` }, 'Merge side notes', [side]);
+  const r = git('push', '-q', 'origin', `${merge}:refs/heads/unhooked-merge`);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /pre-push: the secret scan of the commits this push sends failed/);
+  assert.equal((r.stdout + r.stderr).includes(fake), false);
+});
+
+// git push runs outside the sandbox, and a sandboxed command can write the
+// repo config, where a textconv driver names a program git log -p runs.
+test('the push-time secret scan runs no textconv program from the repo config', { skip: SKIP }, () => {
+  const marker = join(repo, '.review', 'textconv-ran');
+  const attributes = join(repo, '.git/info/attributes');
+  mkdirSync(join(repo, '.git/info'), { recursive: true });
+  writeFileSync(attributes, '*.md diff=probe\n');
+  assert.equal(git('config', 'diff.probe.textconv', `touch '${marker}'; cat`).status, 0);
+  try {
+    const commit = commitWithout({ 'docs/textconv.md': '# Textconv\n' }, 'Add textconv notes');
+    const r = git('push', '-q', 'origin', `${commit}:refs/heads/unhooked-textconv`);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(existsSync(marker), false, 'the textconv program ran');
+  } finally {
+    rmSync(attributes, { force: true });
+    git('config', '--unset', 'diff.probe.textconv');
+  }
+});
+
+// With no origin/main there is nothing to measure from, as on a first
+// publish of a repo with older history, so the commit checks do not run.
+test('with no origin/main, a push runs no commit checks', { skip: SKIP }, () => {
+  const saved = git('rev-parse', 'refs/remotes/origin/main').stdout.trim();
+  assert.equal(git('update-ref', '-d', 'refs/remotes/origin/main').status, 0);
+  try {
+    const commit = commitWithout({ 'docs/old.md': '# Old\n' }, 'B'.repeat(61));
+    const r = git('push', '-q', 'origin', `${commit}:refs/heads/older-history`);
+    assert.equal(r.status, 0, r.stderr);
+  } finally {
+    assert.equal(git('update-ref', 'refs/remotes/origin/main', saved).status, 0);
+  }
+});
+
 test('a pushed commit that no commit hook checked is refused when it adds a numbered copy', { skip: SKIP }, () => {
   const commit = commitWithout({ 'docs/index 2.md': '# Copy\n' }, 'Add an unhooked copy');
   const r = git('push', '-q', 'origin', `${commit}:refs/heads/unhooked-copy`);
@@ -260,7 +307,7 @@ test('a pushed commit that no commit hook checked is refused when it adds a numb
 
 test('a commit that git rebase --continue wrote with a planted message is refused at push', { skip: SKIP }, () => {
   const upstream = commitWithout({ 'docs/resume.md': 'upstream\n' }, 'Add resume notes upstream');
-  const feat = commitWithout({ 'docs/resume.md': 'feat\n' }, 'Add resume notes on feat');
+  const feat = commitWithout({ 'docs/resume.md': 'feat\n', 'src/resume.js': 'export const resume = 1;\n' }, 'Add resume notes on feat');
   setCheck(0);
   assert.equal(git('branch', 'resume-feat', feat).status, 0);
   assert.equal(git('switch', '-q', 'resume-feat').status, 0);
