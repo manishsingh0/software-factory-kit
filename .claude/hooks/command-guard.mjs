@@ -1294,11 +1294,17 @@ const MESSAGES = {
   halfApplyUnsure: (command) =>
     'the guard cannot tell whether this command would change a path the sandbox keeps read-only (`.githooks/`, `.claude/settings.json`, `.claude/hooks/`, `.claude/agents/` and others), so git could half-apply it: a git call failed, a name did not resolve, or an option is unknown to the guard.' +
     `Instead: ask the owner to run \`${command}\` in their own shell.`,
+  // The owner runs it outside the sandbox, on state the guard did not read,
+  // so the message names what the owner checks first.
   rebaseResume: (command, action) =>
-    `git rebase ${action} acts on the state that a rebase saved under .git/. A sandboxed command can write that state, so the guard does not read it. ` +
-    'That state names the commits to replay, exec lines that run as commands, and the commit that --abort returns to. ' +
+    `git rebase ${action} acts on the state a rebase saved in .git/rebase-merge/ or .git/rebase-apply/. ` +
+    'A sandboxed command can write that state, so the guard does not read it. ' +
     `Instead: ask the owner to run \`${command}\` in their own shell. ` +
-    'The owner runs it only for a rebase they started, after reading the exec lines in .git/rebase-merge/git-rebase-todo.',
+    (action === '--abort'
+      ? 'First the owner checks that orig-head there is the commit the branch held before the rebase. ' +
+        'They also check that head-name names that branch. git reflog shows both.'
+      : 'First the owner reads every line of the todo file there, pick and exec (x) lines included. ' +
+        'Each line must be a commit or a command they expect.'),
   treeForm:
     'a git switch, checkout or rebase must run as a command of its own, so the guard can check what it would change: git as the first word, literal words, and no other command in the line. ' +
     'Outside single quotes it may hold none of $ ` { } * ? [ ] ( ) ~ ^ # < >, and no variable may come before git. It may not use git -c, --config-env, --exec-path, --git-dir, --work-tree or --bare. ' +
@@ -1309,8 +1315,9 @@ const MESSAGES = {
     'Instead: run the git command the alias stands for, on its own. ' +
     'To mention it in a commit message, write the message to a file and use git commit -F <file>.',
   deepNesting:
-    'this command nests command strings more than 3 levels deep: a $( ), a backtick, or a string a shell runs. ' +
-    'The guard reads 3 levels, so it cannot check the command that runs there. A $( or a backtick inside single quotes counts too. ' +
+    'this command nests command strings more than 3 levels deep. ' +
+    'Such a string is a $( ), a backtick, or a quoted string that may run as a command. ' +
+    'The guard reads 3 levels, so it cannot check the command there. A $( or a backtick inside single quotes counts too. ' +
     'Instead: run the inner command on its own, or write the text to a file and pass the file.',
   ownerAlone:
     'this command needs the owner, who runs it outside the sandbox with no guard, so it must be one git command on its own, with literal words and no redirection. ' +

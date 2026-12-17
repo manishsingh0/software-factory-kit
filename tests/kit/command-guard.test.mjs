@@ -1291,11 +1291,16 @@ function stoppedRebase(backend) {
 function assertRebaseResume(repo, command, action) {
   const r = runCommand(command, repo);
   assert.equal(r.status, 2, `${command}: ${r.stderr}`);
+  const check =
+    action === '--abort'
+      ? 'First the owner checks that orig-head there is the commit the branch held before the rebase. ' +
+        'They also check that head-name names that branch. git reflog shows both.'
+      : 'First the owner reads every line of the todo file there, pick and exec (x) lines included. ' +
+        'Each line must be a commit or a command they expect.';
   const message =
-    `git rebase ${action} acts on the state that a rebase saved under .git/. A sandboxed command can write that state, so the guard does not read it. ` +
-    'That state names the commits to replay, exec lines that run as commands, and the commit that --abort returns to. ' +
-    `Instead: ask the owner to run \`${command}\` in their own shell. ` +
-    'The owner runs it only for a rebase they started, after reading the exec lines in .git/rebase-merge/git-rebase-todo.';
+    `git rebase ${action} acts on the state a rebase saved in .git/rebase-merge/ or .git/rebase-apply/. ` +
+    'A sandboxed command can write that state, so the guard does not read it. ' +
+    `Instead: ask the owner to run \`${command}\` in their own shell. ${check}`;
   assert.ok(r.stderr.includes(message), `${command}: ${r.stderr}`);
 }
 
