@@ -3,11 +3,11 @@
 // its agent file.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 
 const KIT = fileURLToPath(new URL('../..', import.meta.url));
 const read = (path) => readFileSync(join(KIT, path), 'utf8');
@@ -50,6 +50,15 @@ test('settings.json pre-allows the routine commands of the flow', () => {
     'Bash(sh scripts/setup.sh)',
   ];
   assert.deepEqual([...allow].sort(), [...expected].sort());
+});
+
+// Edit rules cover every built-in tool that edits files. A leading "/"
+// anchors the path at the project folder in project settings.
+test('gap 6: settings.json asks the owner before each edit of a protected path', () => {
+  const ask = JSON.parse(read('.claude/settings.json')).permissions?.ask ?? [];
+  for (const rule of ['Edit(/.githooks/**)', 'Edit(/.github/**)', 'Edit(/docs/project.md)']) {
+    assert.ok(ask.includes(rule), `ask holds ${rule}`);
+  }
 });
 
 test('settings.json keeps .env files unreadable and .env.example readable', () => {
@@ -256,7 +265,55 @@ test('settings.json requires the sandbox as an extra layer', () => {
   }
 });
 
+test('gap 5: the sandbox denies key files as it denies .env files', () => {
+  const files = JSON.parse(read('.claude/settings.json')).sandbox.credentials.files;
+  const denied = files.filter((f) => f.mode === 'deny').map((f) => f.path);
+  for (const name of ['*.pem', '*.key']) {
+    assert.ok(denied.includes(`./${name}`), `sandbox denies ./${name}`);
+    assert.ok(denied.includes(`./**/${name}`), `sandbox denies ./**/${name} at any depth`);
+  }
+});
+
+// No sandboxed command writes .githooks/, so a moved origin/main ref
+// gains nothing. "./" ties the path to the project root, so kit tests may
+// still write .githooks/ in temporary repos. .github/ stays writable:
+// bootstrap edits the CI workflow.
+test('gap 3: the sandbox denies writes to the project .githooks/ only', () => {
+  const sandbox = JSON.parse(read('.claude/settings.json')).sandbox;
+  assert.deepEqual(sandbox.filesystem?.denyWrite, ['./.githooks']);
+});
+
+// The guard sends some commands to the owner with one phrase. The lead and
+// the builder each say, by that phrase, what to do with such a command.
+test('gap 3: the lead and the builder handle each command the guard sends to the owner', () => {
+  const phrase = 'ask the owner to run';
+  assert.ok(read('.claude/hooks/command-guard.mjs').includes(`Instead: ${phrase}`));
+  for (const path of ['.claude/agents/lead.md', '.claude/agents/builder.md']) {
+    assert.ok(read(path).includes(`"${phrase}"`), `${path} names the phrase`);
+  }
+  // After a merge the lead switches to main; on some branches the owner runs it.
+  assert.match(read('.claude/agents/lead.md'), /^12\. .*\.claude\/settings\.json.*the owner runs it/m);
+});
+
 test('protect-main.sh is not pre-allowed', () => {
   const allow = JSON.parse(read('.claude/settings.json')).permissions?.allow ?? [];
   assert.equal(allow.some((rule) => rule.includes('protect-main')), false);
+});
+
+// Review IDs live only in gitignored notes, so a kit file that cites one
+// points an adopter at nothing. Comments and messages state the reason.
+const REVIEW_ID = /\bR[0-9]+-[A-Za-z]+[0-9]+\b|review findings? R[0-9]/;
+
+test('no kit file cites a review ID', () => {
+  // Secret files are never read, not even to scan them.
+  const env = '\\.e' + 'nv';
+  const secret = new RegExp(`(^${env})|(${env}$)|\\.(pem|key)$`, 'i');
+  const paths = ['AGENTS.md', 'README.md', 'CLAUDE.md'];
+  for (const dir of ['.claude', '.githooks', 'tests', 'scripts', 'docs', '.github']) {
+    for (const entry of readdirSync(join(KIT, dir), { recursive: true, withFileTypes: true })) {
+      if (entry.isFile() && !secret.test(entry.name)) paths.push(relative(KIT, join(entry.parentPath, entry.name)));
+    }
+  }
+  assert.ok(paths.length > 20, `only ${paths.length} files`);
+  assert.deepEqual(paths.filter((path) => REVIEW_ID.test(read(path))), []);
 });

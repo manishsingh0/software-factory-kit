@@ -24,6 +24,11 @@
       "Bash(sh scripts/check-fast)",
       "Bash(sh scripts/setup.sh)"
     ],
+    "ask": [
+      "Edit(/.githooks/**)",
+      "Edit(/.github/**)",
+      "Edit(/docs/project.md)"
+    ],
     "deny": [
       "Read(.env)",
       "Read(.env.*)",
@@ -76,6 +81,11 @@
       "git push *",
       "git ls-remote origin *"
     ],
+    "filesystem": {
+      "denyWrite": [
+        "./.githooks"
+      ]
+    },
     "network": {
       "allowedDomains": [
         "github.com"
@@ -113,6 +123,22 @@
         },
         {
           "path": "./**/.envrc",
+          "mode": "deny"
+        },
+        {
+          "path": "./*.pem",
+          "mode": "deny"
+        },
+        {
+          "path": "./**/*.pem",
+          "mode": "deny"
+        },
+        {
+          "path": "./*.key",
+          "mode": "deny"
+        },
+        {
+          "path": "./**/*.key",
           "mode": "deny"
         }
       ]

@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // PreToolUse hook on the Bash tool. A written rule is easy to forget; this
-// hook stops the command before it runs. It refuses five classes of command
+// hook stops the command before it runs. It refuses these classes of command
 // and lets every other command through:
 //   1. a command that names a .env file other than .env.example, or a file
-//      ending in .env; a recursive grep that does not keep .env files out;
-//      a search told to read files git ignores;
+//      ending in .env, in its text or after quote removal; a recursive
+//      grep that does not keep .env files out; a search told to read files
+//      git ignores; a command that names a key file (*.pem, *.key);
 //   2. a command that bypasses a git hook, or a git commit or push while the
 //      kit's hooks are off (core.hooksPath is not .githooks);
 //   3. a force push with no branch named, or one to HEAD, @, main, master
@@ -13,14 +14,37 @@
 //   4. git rebase --exec, git diff --no-index, --output on any git command,
 //      git add --force, git switch --force or --discard-changes, gh pr merge
 //      by any agent but the lead, and gh pr edit --base;
-//   5. any command, when the hook input cannot be read.
+//   5. any command, when the hook input cannot be read;
+//   6. a command that runs outside the sandbox (sandbox.excludedCommands)
+//      and could run a program the guard cannot see: git --upload-pack,
+//      --receive-pack, --exec or ls-remote -u, or a substitution or a
+//      redirection to a file anywhere in the same command;
+//   7. a git pull other than a fast-forward of main from origin, on main;
+//   8. a gh pr create or edit body file outside the repo's .review/
+//      folder, and any body file on gh pr merge;
+//   9. git fetch, pull, push or ls-remote while .githooks/ differs from
+//      where HEAD left origin/main; a git fetch that names a refspec or a
+//      repository other than origin; gh pr create before HEAD is pushed;
+//      gh pr merge --delete-branch; an excluded git command in a bare repo
+//      or inside .git/; a command that could move origin/main
+//      (update-ref, replace, a push to a repo other than origin).
+//  10. a git switch, checkout or rebase (or an alias for one) that would
+//      change a path the sandbox keeps read-only, such as .githooks/ or
+//      .claude/hooks/, so git would half-apply it; a switch, checkout or
+//      rebase that does not run alone, with literal words, as git's first
+//      word; git rebase --continue, --skip or --abort in a work tree, since
+//      the guard does not read their saved state; and a command string
+//      nested more than 3 levels deep, past what the guard reads.
+// Classes 9 and 10 send some commands to the owner. That route comes last,
+// after every other check has passed, and only for one plain git command.
 // It reads the command text only, never a script the command runs, so a
 // committed script may still load .env or set core.hooksPath.
 // Node built-ins only. Exit 2 blocks the call and hands stderr to Claude Code.
 
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const NAME = '.claude/hooks/command-guard.mjs';
@@ -60,6 +84,19 @@ function namesEnvFile(command) {
   }
   return false;
 }
+
+// Class 1, for key files. A private key or certificate (*.pem, *.key) is a
+// secret too. Code often reads a field named key (jq .key, obj.key), so a
+// name counts as a file only when it stands as a whole word, or as the
+// value after an option's "=", and its last path part starts with a
+// letter, a digit or one of _ @ + ~ -, never a dot or a bracket. In the raw
+// text it must follow the start, a space, "=", a quote, < or >, and end
+// the word. After quote removal, the whole word must be such a path.
+const KEY_PATH = '(?:[\\w@+~.-]*\\/)*[\\w@+~-][\\w@+~.-]*\\.(?:pem|key)';
+const KEY_IN_TEXT = new RegExp(`(?:^|[\\s='"<>])${KEY_PATH}(?=$|[\\s'";&|<>)])`, 'i');
+const KEY_WORD = new RegExp(`^(?:-[^=]*=)?${KEY_PATH}$`, 'i');
+
+const namesKeyFile = (text) => KEY_IN_TEXT.test(text);
 
 // Split a command into segments of words, the way a shell would at a first
 // approximation: quotes group, a backslash escapes, and ; & | ( ) newline and
@@ -298,24 +335,75 @@ function gitRiskyOption(words) {
 // backticks) can't be checked from the text, so commit and push refuse it.
 const dynamic = (path) => /[$`]/.test(path);
 
-function hooksVerdict(words, cwd) {
+// The folder a git command acts on: the working directory, or the path
+// after git -C. null when the shell fills it in.
+function gitDir(words, cwd) {
   const g = words.findIndex(isGit);
-  if (g < 0) return null;
   let dir = cwd;
   let i = g + 1;
   while (i < words.length && words[i].startsWith('-')) {
     if (words[i] === '-C' && words[i + 1] !== undefined) dir = dir === null || dynamic(words[i + 1]) ? null : resolve(dir, words[i + 1]);
     i += GLOBAL_WITH_ARG.has(words[i]) ? 2 : 1;
   }
-  if (words[i] !== 'commit' && words[i] !== 'push') return null;
-  if (dir === null) return 'hooksUnknown';
-  // Variables an outer git sets would point these reads at another repo.
+  return dir;
+}
+
+// Runs git in dir, outside the sandbox, as this hook runs. Variables an
+// outer git sets would point it at another repo. A repo's config could name
+// an fsmonitor program, so that is off; callers use only commands that read
+// refs, objects and the index, never the working tree.
+function gitAt(dir, ...args) {
   const env = { ...process.env };
-  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX']) delete env[name];
-  const git = (...args) => spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', env });
-  const inside = git('rev-parse', '--is-inside-work-tree');
-  if (inside.status !== 0 || inside.stdout.trim() !== 'true') return null;
-  return git('config', '--get', 'core.hooksPath').stdout.trim() === '.githooks' ? null : 'hooksOff';
+  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete env[name];
+  // No lazy fetch from a partial clone's promisor (a network program). No
+  // replace refs, grafts or commit-graph file, which a sandboxed command can
+  // write and which could change the parents merge-base reads.
+  env.GIT_NO_LAZY_FETCH = '1';
+  env.GIT_NO_REPLACE_OBJECTS = '1';
+  env.GIT_GRAFT_FILE = '/dev/null';
+  // Past maxBuffer, Node kills git and the check fails closed; 64 MiB keeps
+  // a large repo's output from doing that.
+  return spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.commitGraph=false', '-C', dir, ...args], { encoding: 'utf8', env, maxBuffer: 64 * 1024 * 1024 });
+}
+
+const insideWorkTree = (dir) => repoState(dir) === 'inside';
+
+// 'inside' a work tree, 'git-dir' (a bare repo, or inside .git/),
+// 'outside' any repo, or 'error' for any other git failure.
+function repoState(dir) {
+  const r = gitAt(dir, 'rev-parse', '--is-inside-work-tree', '--is-bare-repository', '--is-inside-git-dir');
+  if (r.status !== 0) return /not a git repository/.test(r.stderr ?? '') ? 'outside' : 'error';
+  const [work, bare, gitDir] = r.stdout.trim().split('\n');
+  if (bare === 'true' || gitDir === 'true') return 'git-dir';
+  return work === 'true' ? 'inside' : 'error';
+}
+
+function hooksVerdict(words, cwd) {
+  const git = gitSub(words);
+  if (!git || (git.sub !== 'commit' && git.sub !== 'push')) return null;
+  const dir = gitDir(words, cwd);
+  if (dir === null) return 'hooksUnknown';
+  if (!insideWorkTree(dir)) return null;
+  return gitAt(dir, 'config', '--get', 'core.hooksPath').stdout.trim() === '.githooks' ? null : 'hooksOff';
+}
+
+// Class 7. git pull runs outside the sandbox. A pull that makes a merge
+// commit runs pre-merge-commit, and so the whole check, outside it. A pull
+// of any branch but main checks out that branch's .githooks/ and runs its
+// post-merge hook. So only a fast-forward of main from origin passes, with
+// main checked out.
+const PULL_OPTIONS = new Set(['--ff-only', '-q', '--quiet']);
+
+function pullVerdict(ex, words, cwd) {
+  if (ex.tool !== 'git' || ex.sub !== 'pull') return null;
+  const options = ex.args.filter((w) => w.startsWith('-'));
+  const repos = ex.args.filter((w) => !w.startsWith('-'));
+  if (!options.includes('--ff-only') || options.some((w) => !PULL_OPTIONS.has(w))) return 'pull';
+  if (repos.length !== 0 && (repos.length !== 2 || repos[0] !== 'origin' || repos[1] !== 'main')) return 'pull';
+  const dir = gitDir(words, cwd);
+  if (dir === null) return 'pull';
+  const branch = gitAt(dir, 'symbolic-ref', '--quiet', '--short', 'HEAD');
+  return branch.status === 0 && branch.stdout.trim() === 'main' ? null : 'pull';
 }
 
 // The working directory after a cd segment: null when the shell fills it in.
@@ -422,11 +510,734 @@ function grepReadsEnv(words) {
   return true;
 }
 
-// Checks a command and each quoted command string inside it.
-function gitVerdict(text, agentType, cwd, depth = 0) {
+// Excluded commands. .claude/settings.json lists these in
+// sandbox.excludedCommands and pre-allows them, so they run outside the
+// sandbox with no prompt. This guard is the only check on them.
+const EXCLUDED_GIT = new Set(['fetch', 'pull', 'push', 'ls-remote']);
+const EXCLUDED_GH = new Set(['create', 'edit', 'view', 'checks', 'merge']);
+const isGh = (w) => w === 'gh' || w.endsWith('/gh');
+
+function excluded(words) {
+  const git = gitSub(words);
+  if (git && EXCLUDED_GIT.has(git.sub)) return { tool: 'git', ...git };
+  const g = words.findIndex(isGh);
+  if (g >= 0 && words[g + 1] === 'pr' && EXCLUDED_GH.has(words[g + 2])) return { tool: 'gh', sub: words[g + 2], args: words.slice(g + 3) };
+  return null;
+}
+
+// Class 6. Outside the sandbox, an option that makes git run a program
+// it names runs that program with the owner's full access. Git accepts any
+// unique prefix of a long option, so a prefix of one of these counts too.
+const RUNS_PROGRAM = ['--upload-pack', '--receive-pack', '--exec'];
+
+// A variable set before the command (GIT_SSH_COMMAND=..., PATH=...) and the
+// git options -c, --config-env and --exec-path can name a program too.
+// --git-dir, --work-tree and --bare point git at another repo, and so at
+// its config.
+const PROGRAM_GLOBALS = ['-c', '--config-env', '--exec-path', '--git-dir', '--work-tree', '--bare'];
+
+function runsProgram(ex, words) {
+  const at = words.findIndex(ex.tool === 'git' ? isGit : isGh);
+  if (words.slice(0, at).some((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w))) return true;
+  if (ex.tool !== 'git') return false;
+  const globals = words.slice(at + 1, words.length - ex.args.length - 1);
+  if (globals.some((w) => PROGRAM_GLOBALS.some((o) => w === o || w.startsWith(`${o}=`)))) return true;
+  for (const w of ex.args) {
+    if (w.startsWith('--') && w.length > 2) {
+      const name = w.split('=')[0];
+      if (RUNS_PROGRAM.some((o) => o.startsWith(name))) return true;
+    } else if (ex.sub === 'ls-remote' && /^-[^-]/.test(w) && w.includes('u')) {
+      // git ls-remote -u is --upload-pack, alone or in a cluster such as -qu.
+      return true;
+    }
+  }
+  return false;
+}
+
+// Class 6, by another route. A command substitution, a process
+// substitution or a redirection to a file in the same command as an
+// excluded command could run a program or write a file outside the
+// sandbox. Only fd copies (2>&1) and /dev/null pass. Single quotes make
+// everything literal; double quotes still expand $( and backticks.
+const REDIRECT = /^(<<<|<<-?|<>|<&|>>|>&|>\||<|>)[ \t]*([^\s;&|()<>'"]*)/;
+
+function substitutesOrRedirects(text) {
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (quote === "'") {
+      if (c === "'") quote = null;
+      continue;
+    }
+    if (c === '\\') {
+      i += 1;
+      continue;
+    }
+    // Any $ outside single quotes: $(...) runs a command, $'...' escapes can
+    // hide a quote from this scan, and bash splits an unquoted $name (even
+    // $IFS) into words after this guard reads them.
+    if (c === '`' || c === '$') return true;
+    if (quote === '"') {
+      if (c === '"') quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+    } else if ('{}*?[]()~^#'.includes(c)) {
+      // The shell expands braces, globs and ~ after this guard reads the
+      // words ({x,--body-file=k} becomes two words), zsh's extended glob adds
+      // ^, # and ~, and zsh runs code in =(...) and in glob qualifiers. A
+      // subshell hides the rest. A # comment is refused with them.
+      return true;
+    } else if (c === '<' || c === '>') {
+      const m = REDIRECT.exec(text.slice(i));
+      const [, op, target] = m;
+      const fdCopy = (op === '>&' || op === '<&') && /^(\d+|-)$/.test(target);
+      const devNull = !op.startsWith('<<') && target === '/dev/null';
+      if (!fdCopy && !devNull) return true;
+      i += m[0].length - 1;
+    }
+  }
+  return false;
+}
+
+// Class 9. A fetch that names a refspec can write any ref, origin/main
+// included (git fetch . +evil:refs/remotes/origin/main), and so fake the
+// reference point of the hooks check below. Only fetches of origin that
+// name at most one plain branch pass.
+const FETCH_OPTIONS = new Set(['--prune', '-p', '--quiet', '-q']);
+const BRANCH_NAME = /^[A-Za-z0-9._/-]+$/;
+
+function fetchVerdict(ex) {
+  if (ex.tool !== 'git' || ex.sub !== 'fetch') return null;
+  const options = ex.args.filter((w) => w.startsWith('-'));
+  const names = ex.args.filter((w) => !w.startsWith('-'));
+  if (options.some((w) => !FETCH_OPTIONS.has(w))) return 'fetch';
+  if (names.length > 2 || (names.length > 0 && names[0] !== 'origin')) return 'fetch';
+  return names.length === 2 && !BRANCH_NAME.test(names[1]) ? 'fetch' : null;
+}
+
+// Class 9. Git runs the hooks in .githooks/ of the working tree. A sandboxed
+// command can write there, and git fetch, pull, push and ls-remote then run
+// those hooks outside the sandbox. So these commands run only while
+// .githooks/ matches the point where HEAD left origin/main: no tracked
+// change, staged or not, and no untracked or ignored file. Measuring from
+// the merge base lets a main that lags origin/main still pull. With no
+// origin/main yet (the first push), there is nothing to compare with.
+// The working tree is read with Node, never with git: a git command that
+// reads it could run a filter or fsmonitor program the repo's config names.
+function treeHooks(lines, pathAt) {
+  const out = new Map();
+  for (const line of lines.split('\0').filter(Boolean)) {
+    const [meta, path] = line.split('\t');
+    const parts = meta.split(' ');
+    out.set(path, `${parts[0]} ${parts[pathAt]}`);
+  }
+  return out;
+}
+
+function workTreeHooks(top, algo) {
+  const out = new Map();
+  const blob = (buf) => createHash(algo).update(`blob ${buf.length}\0`).update(buf).digest('hex');
+  const walk = (rel) => {
+    const abs = join(top, rel);
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink()) out.set(rel, `120000 ${blob(Buffer.from(readlinkSync(abs)))}`);
+    else if (st.isDirectory()) for (const name of readdirSync(abs)) walk(`${rel}/${name}`);
+    else if (st.isFile()) out.set(rel, `${st.mode & 0o100 ? '100755' : '100644'} ${blob(readFileSync(abs))}`);
+    else out.set(rel, 'not a file');
+  };
+  try {
+    lstatSync(join(top, '.githooks'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return out;
+    throw error;
+  }
+  walk('.githooks');
+  return out;
+}
+
+const sameMap = (a, b) => a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
+
+function hooksChangedVerdict(ex, words, cwd) {
+  if (ex.tool !== 'git') return null;
+  const dir = gitDir(words, cwd);
+  if (dir === null) return 'hooksUnknown';
+  const state = repoState(dir);
+  if (state === 'outside') return null;
+  if (state === 'git-dir') return 'bareRepo';
+  if (state === 'error') return 'hooksBase';
+  try {
+    const run = (...args) => {
+      const r = gitAt(dir, ...args);
+      if (r.status !== 0) throw new Error(r.stderr);
+      return r.stdout;
+    };
+    if (run('for-each-ref', '--format=%(objectname)', 'refs/remotes/origin/main').trim() === '') return null;
+    const base = run('merge-base', 'HEAD', 'refs/remotes/origin/main').trim();
+    const top = run('rev-parse', '--show-toplevel').trim();
+    const algo = run('rev-parse', '--show-object-format').trim();
+    const reviewed = treeHooks(run('-C', top, 'ls-tree', '-r', '-z', base, '--', '.githooks'), 2);
+    const staged = treeHooks(run('-C', top, 'ls-files', '-s', '-z', '--', '.githooks'), 1);
+    const present = workTreeHooks(top, algo);
+    return sameMap(reviewed, staged) && sameMap(reviewed, present) ? null : 'hooksChanged';
+  } catch {
+    return 'hooksBase';
+  }
+}
+
+// Class 9. The hooks check measures from refs/remotes/origin/main, a local
+// ref. These commands could move it, or make git read another object for
+// it, so they are refused: git update-ref, git replace, a git symbolic-ref
+// that writes, a git branch -r that writes, a push to any repo but origin
+// or to a ref outside refs/heads/, and any text that names .git/refs or
+// packed-refs. A script can still write the ref: this closes the common
+// routes, not every route.
+// Git accepts short clusters (-rd) and any unique prefix of a long option
+// (--rem, --del), so an option counts when a cluster holds its letter, or
+// when the word is a prefix of its long name.
+const shortHas = (w, letters) => /^-[^-]/.test(w) && [...w.split('=')[0].slice(1)].some((c) => letters.includes(c));
+const longPrefix = (w, names, min = 3) => {
+  const name = w.split('=')[0];
+  return name.startsWith('--') && name.length >= min && names.some((n) => n.startsWith(name));
+};
+const BRANCH_WRITE_LONG = ['--delete', '--move', '--copy', '--force', '--set-upstream-to', '--unset-upstream'];
+
+function writesRefs(words) {
+  const git = gitSub(words);
+  if (!git) return false;
+  const { sub, args } = git;
+  if (sub === 'update-ref' || sub === 'replace') return true;
+  if (sub === 'symbolic-ref') {
+    return args.some((w) => shortHas(w, 'd') || longPrefix(w, ['--delete'])) || args.filter((w) => !w.startsWith('-')).length >= 2;
+  }
+  if (sub === 'branch' && args.some((w) => shortHas(w, 'r') || longPrefix(w, ['--remotes'], 5))) {
+    return args.some((w) => shortHas(w, 'dDmMcCfu') || longPrefix(w, BRANCH_WRITE_LONG));
+  }
+  if (sub !== 'push') return false;
+  // As in git, a positional repository wins over --repo.
+  let repoOption = null;
+  const positional = [];
+  for (let j = 0; j < args.length; j += 1) {
+    const w = args[j];
+    if (w === '--repo') repoOption = args[(j += 1)] ?? '';
+    else if (w.startsWith('--repo=')) repoOption = w.slice('--repo='.length);
+    else if (PUSH_VALUE.has(w)) j += 1;
+    else if (!w.startsWith('-')) positional.push(w);
+  }
+  const repo = positional.length > 0 ? positional[0] : repoOption;
+  const refspecs = positional.slice(1);
+  if (repo !== null && repo !== 'origin') return true;
+  return refspecs.some((r) => {
+    const dest = r.includes(':') ? r.slice(r.lastIndexOf(':') + 1) : r.replace(/^\+/, '');
+    return dest.startsWith('refs/') && !dest.startsWith('refs/heads/');
+  });
+}
+
+const NAMES_REF_STORE = /\.git\/refs\b|packed-refs/;
+
+// Class 9. gh pr create pushes the branch itself when origin lacks HEAD,
+// outside the sandbox and out of this guard's sight. So it runs only when
+// HEAD equals origin/<current branch>.
+function prUnpushedVerdict(ex, dir) {
+  if (ex.tool !== 'gh' || ex.sub !== 'create') return null;
+  if (dir === null) return 'prUnpushed';
+  const branch = gitAt(dir, 'symbolic-ref', '--quiet', '--short', 'HEAD');
+  if (branch.status !== 0) return 'prUnpushed';
+  const head = gitAt(dir, 'rev-parse', '--verify', '--quiet', 'HEAD');
+  const pushed = gitAt(dir, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch.stdout.trim()}`);
+  return head.status === 0 && pushed.status === 0 && head.stdout.trim() === pushed.stdout.trim() ? null : 'prUnpushed';
+}
+
+// Class 8. gh pr create and gh pr edit post a file's text to GitHub, from
+// outside the sandbox, so a body file could carry a key or a secret off the
+// machine. The file must be a regular file under the repo's own .review/
+// folder, where the builder writes the pull request body. --template reads
+// a file into the body too. gh pr merge posts no file at all.
+// gh takes a short option's value from the rest of the word (-Fx, -F=x) or
+// from the next word, and a cluster such as -dF holds flags first. Any
+// letter may come before F, so a cluster that holds F always names a file
+// (fail closed: -tFix, a title, is read as the file "ix" and refused).
+const BODY_LONG = { create: ['--body-file', '--template'], edit: ['--body-file'], merge: ['--body-file'] };
+const BODY_SHORT = { create: 'FT', edit: 'F', merge: 'F' };
+
+function bodyFiles(ex) {
+  const files = [];
+  const { args, sub } = ex;
+  for (let j = 0; j < args.length; j += 1) {
+    const w = args[j];
+    if (w === '--') break;
+    const long = BODY_LONG[sub].find((n) => w === n || w.startsWith(`${n}=`));
+    if (long) {
+      files.push(w === long ? args[(j += 1)] ?? '' : w.slice(long.length + 1));
+    } else if (/^-[A-Za-z]/.test(w)) {
+      const k = [...w].findIndex((c, at) => at > 0 && BODY_SHORT[sub].includes(c));
+      if (k > 0) {
+        const rest = w.slice(k + 1).replace(/^=/, '');
+        files.push(rest !== '' ? rest : args[(j += 1)] ?? '');
+      }
+    }
+  }
+  return files;
+}
+
+// True when file, read from dir, is a regular file whose real path lies
+// under the real .review/ folder of dir's work tree, and .review/ is no
+// symlink. Any error fails closed.
+function underReview(file, dir) {
+  if (file === '' || file === '-' || dynamic(file)) return false;
+  const top = gitAt(dir, 'rev-parse', '--show-toplevel');
+  if (top.status !== 0) return false;
+  try {
+    const review = join(realpathSync(top.stdout.trim()), '.review');
+    if (!lstatSync(review).isDirectory()) return false;
+    const path = resolve(dir, file);
+    const st = lstatSync(path);
+    // A hard link (nlink > 1) shares its data with a file elsewhere.
+    if (!st.isFile() || st.nlink !== 1) return false;
+    return realpathSync(path).startsWith(review + sep);
+  } catch {
+    return false;
+  }
+}
+
+// Class 9. gh pr merge --delete-branch makes gh check out the base branch
+// and pull, outside the sandbox, so git runs the hooks in .githooks/.
+function mergeDeletesBranch(ex) {
+  if (ex.tool !== 'gh' || ex.sub !== 'merge') return false;
+  // pflag also takes -d=true and -md=1.
+  return ex.args.some((w) => w === '--delete-branch' || w.startsWith('--delete-branch=') || (/^-[^-]/.test(w) && w.split('=')[0].includes('d')));
+}
+
+function bodyFileVerdict(ex, dir) {
+  if (ex.tool !== 'gh' || !BODY_LONG[ex.sub]) return null;
+  const files = bodyFiles(ex);
+  if (files.length === 0) return null;
+  if (ex.sub === 'merge') return 'mergeBody';
+  if (dir === null) return 'bodyFile';
+  return files.every((f) => underReview(f, dir)) ? null : 'bodyFile';
+}
+
+// Class 10. The sandbox keeps these paths read-only: .githooks/ by the
+// kit's denyWrite rule, the rest by Claude Code itself. A sandboxed git
+// switch, checkout or rebase that would change one cannot write it, yet
+// exits 0 and moves HEAD: the tree is left half-applied. So the guard reads
+// what the command would change, and sends it to the owner when that
+// touches a read-only path. When it cannot tell, it does the same.
+const READ_ONLY = ['.githooks', '.claude/settings.json', '.claude/settings.local.json', '.claude/hooks', '.claude/agents', '.claude/commands', '.claude/skills', '.mcp.json'];
+const READ_ONLY_SHOWN = ['.githooks/', '.claude/settings.json', '.claude/settings.local.json', '.claude/hooks/', '.claude/agents/', '.claude/commands/', '.claude/skills/', '.mcp.json'];
+const EMPTY_TREE = 'empty';
+const TREE_WRITERS = new Set(['switch', 'checkout', 'rebase']);
+// git subcommands that are no alias. Any other word may be an alias, so
+// the guard asks git what it stands for.
+const BUILTINS = new Set([
+  'add', 'am', 'apply', 'archive', 'bisect', 'blame', 'branch', 'bundle', 'cat-file', 'check-ignore', 'cherry', 'cherry-pick',
+  'clean', 'clone', 'commit', 'commit-tree', 'config', 'count-objects', 'describe', 'diff', 'diff-files', 'diff-index', 'diff-tree',
+  'fetch', 'for-each-ref', 'format-patch', 'fsck', 'gc', 'grep', 'hash-object', 'help', 'init', 'log', 'ls-files', 'ls-remote',
+  'ls-tree', 'merge', 'merge-base', 'mktree', 'mv', 'name-rev', 'notes', 'pull', 'push', 'range-diff', 'read-tree', 'reflog',
+  'remote', 'replace', 'reset', 'restore', 'rev-list', 'rev-parse', 'revert', 'rm', 'shortlog', 'show', 'show-ref', 'sparse-checkout',
+  'stash', 'status', 'submodule', 'switch', 'checkout', 'rebase', 'symbolic-ref', 'tag', 'update-index', 'update-ref', 'var', 'version',
+  'whatchanged', 'worktree', 'write-tree', 'annotate', 'bugreport', 'check-attr', 'check-mailmap', 'check-ref-format',
+  'checkout-index', 'citool', 'column', 'commit-graph', 'credential', 'diagnose', 'difftool', 'fast-export', 'fast-import',
+  'filter-branch', 'fmt-merge-msg', 'gui', 'hook', 'init-db', 'instaweb', 'interpret-trailers', 'maintenance', 'merge-file',
+  'merge-tree', 'mergetool', 'mktag', 'multi-pack-index', 'pack-objects', 'pack-refs', 'patch-id', 'prune', 'prune-packed',
+  'repack', 'replay', 'request-pull', 'rerere', 'send-email', 'show-branch', 'stripspace', 'unpack-objects', 'verify-commit',
+  'verify-pack', 'verify-tag',
+]);
+// Only these options leave an up-to-date rebase with nothing to do. Any
+// other one (--signoff, --whitespace=fix, -i) can make git replay.
+const REBASE_NOOP_SAFE = new Set(['--onto', '--keep-base', '--quiet', '--verbose', '--stat', '--no-stat', '--verify', '--no-verify', '--no-fork-point', '--merge', '--no-autostash']);
+
+// Each command's options: a long name maps to true when it takes a value
+// (the next word, or after "="); a short letter maps to its long name.
+// "rest" takes only the rest of the cluster. git accepts any unique prefix
+// of a long name. An option not listed here makes the guard unsure.
+const SWITCH_OPTIONS = {
+  long: {
+    '--create': true, '--force-create': true, '--orphan': true, '--conflict': true,
+    '--detach': false, '--guess': false, '--no-guess': false, '--track': false, '--no-track': false,
+    '--merge': false, '--quiet': false, '--progress': false, '--no-progress': false,
+    '--force': false, '--discard-changes': false, '--recurse-submodules': false,
+    '--no-recurse-submodules': false, '--ignore-other-worktrees': false,
+    '--overwrite-ignore': false, '--no-overwrite-ignore': false,
+  },
+  short: { c: '--create', C: '--force-create', d: '--detach', t: '--track', m: '--merge', q: '--quiet', f: '--force' },
+};
+const CHECKOUT_OPTIONS = {
+  long: {
+    '-b': true, '-B': true, '--orphan': true, '--conflict': true, '--pathspec-from-file': true,
+    '--pathspec-file-nul': false, '--detach': false, '--guess': false, '--no-guess': false,
+    '--track': false, '--no-track': false, '--merge': false, '--quiet': false, '--progress': false,
+    '--no-progress': false, '--force': false, '--ours': false, '--theirs': false, '--patch': false,
+    '--ignore-skip-worktree-bits': false, '--ignore-other-worktrees': false,
+    '--overwrite-ignore': false, '--no-overwrite-ignore': false, '--recurse-submodules': false,
+    '--no-recurse-submodules': false, '--overlay': false, '--no-overlay': false, '-l': false,
+  },
+  short: { b: '-b', B: '-B', q: '--quiet', f: '--force', t: '--track', l: '-l', m: '--merge', p: '--patch', 2: '--ours', 3: '--theirs' },
+};
+const REBASE_OPTIONS = {
+  long: {
+    '--onto': true, '--strategy': true, '--strategy-option': true, '--exec': true, '--whitespace': true, '--trailer': true,
+    '--keep-base': false, '--continue': false, '--skip': false, '--abort': false, '--quit': false,
+    '--edit-todo': false, '--show-current-patch': false, '--apply': false, '--merge': false,
+    '--empty': false, '--keep-empty': false, '--no-keep-empty': false, '--reapply-cherry-picks': false,
+    '--no-reapply-cherry-picks': false, '--allow-empty-message': false, '--gpg-sign': false,
+    '--no-gpg-sign': false, '--quiet': false, '--verbose': false, '--stat': false, '--no-stat': false,
+    '--verify': false, '--no-verify': false, '--force-rebase': false, '--no-ff': false,
+    '--fork-point': false, '--no-fork-point': false, '--ignore-whitespace': false,
+    '--committer-date-is-author-date': false, '--ignore-date': false, '--reset-author-date': false,
+    '--signoff': false, '--interactive': false, '--rebase-merges': false, '--no-rebase-merges': false,
+    '--root': false, '--autosquash': false, '--no-autosquash': false, '--autostash': false,
+    '--no-autostash': false, '--reschedule-failed-exec': false, '--no-reschedule-failed-exec': false,
+    '--update-refs': false, '--no-update-refs': false,
+  },
+  short: { i: '--interactive', m: '--merge', s: '--strategy', X: '--strategy-option', x: '--exec', q: '--quiet', v: '--verbose', n: '--no-stat', f: '--force-rebase', r: '--rebase-merges', k: '--keep-empty', S: 'rest', C: 'rest' },
+};
+const REBASE_ACTIONS = ['--continue', '--skip', '--abort', '--quit', '--edit-todo', '--show-current-patch'];
+
+// Splits args into options and operands as git's option parser does.
+// Returns null for an option the table does not hold.
+function parseOptions(args, table) {
+  const options = new Map();
+  const operands = [];
+  let paths = null;
+  for (let j = 0; j < args.length; j += 1) {
+    const w = args[j];
+    if (w === '--') {
+      paths = args.slice(j + 1);
+      break;
+    }
+    if (w.startsWith('--')) {
+      const eq = w.indexOf('=');
+      const name = eq < 0 ? w : w.slice(0, eq);
+      const names = Object.hasOwn(table.long, name) ? [name] : Object.keys(table.long).filter((n) => n.startsWith('--') && n.startsWith(name));
+      if (names.length !== 1) return null;
+      const takesValue = table.long[names[0]];
+      const value = eq >= 0 ? w.slice(eq + 1) : takesValue ? args[(j += 1)] : '';
+      if (value === undefined) return null;
+      options.set(names[0], value);
+    } else if (w.startsWith('-') && w.length > 1) {
+      for (let k = 1; k < w.length; k += 1) {
+        const long = table.short[w[k]];
+        if (long === undefined) return null;
+        if (long === 'rest') break;
+        if (table.long[long]) {
+          const value = k + 1 < w.length ? w.slice(k + 1) : args[(j += 1)];
+          if (value === undefined) return null;
+          options.set(long, value);
+          break;
+        }
+        options.set(long, '');
+      }
+    } else {
+      operands.push(w);
+    }
+  }
+  return { options, operands, paths };
+}
+
+// macOS disks ignore letter case, so .GitHooks/pre-push is a read-only
+// path too. git ls-tree has no case-blind pathspec, so the whole tree is
+// listed and filtered here.
+const underReadOnly = (path) => {
+  const p = path.toLowerCase();
+  return READ_ONLY.some((r) => p === r || p.startsWith(`${r}/`));
+};
+
+// The read-only entries of a commit's tree: path -> "mode object". The
+// top level is listed first, so a large tree never floods the output: only
+// the names that match .githooks, .claude or .mcp.json in any case are
+// listed in full.
+const READ_ONLY_TOPS = new Set(READ_ONLY.map((p) => p.split('/')[0]));
+
+function readOnlyEntries(top, commit) {
+  if (commit === EMPTY_TREE) return new Map();
+  const list = (...args) => {
+    const r = gitAt(top, 'ls-tree', '-z', '--full-tree', ...args);
+    if (r.status !== 0) throw new Error(r.stderr);
+    return r.stdout;
+  };
+  const names = list(commit).split('\0').filter(Boolean).map((line) => line.split('\t')[1]).filter((name) => READ_ONLY_TOPS.has(name.toLowerCase()));
+  if (names.length === 0) return new Map();
+  return new Map([...treeHooks(list('-r', commit, '--', ...names), 2)].filter(([path]) => underReadOnly(path)));
+}
+
+// The first read-only folder that a commit in range changed, or null.
+// --full-history keeps side-branch commits that a rebase replays.
+function replayTouches(top, range) {
+  for (const [k, path] of READ_ONLY.entries()) {
+    const r = gitAt(top, 'rev-list', '-1', '--full-history', ...range, '--', `:(icase)${path}`);
+    if (r.status !== 0) throw new Unsure();
+    if (r.stdout.trim() !== '') return READ_ONLY_SHOWN[k];
+  }
+  return null;
+}
+
+function firstDifference(top, a, b) {
+  const x = readOnlyEntries(top, a);
+  const y = readOnlyEntries(top, b);
+  return [...new Set([...x.keys(), ...y.keys()])].sort().find((k) => x.get(k) !== y.get(k)) ?? null;
+}
+
+const commitOf = (top, name) => {
+  const r = gitAt(top, 'rev-parse', '--verify', '--quiet', `${name}^{commit}`);
+  return r.status === 0 ? r.stdout.trim() : null;
+};
+
+// What git switch or git checkout would check out for a name: a local
+// branch, then any commit, then the one remote branch of that name, which
+// git would track (unless --no-guess).
+function targetOf(top, name, guess) {
+  const ref = name === '-' ? '@{-1}' : name;
+  const found = commitOf(top, `refs/heads/${ref}`) ?? commitOf(top, ref);
+  if (found || !guess) return found;
+  const remote = gitAt(top, 'for-each-ref', '--format=%(objectname)', `refs/remotes/*/${ref}`);
+  const lines = remote.status === 0 ? remote.stdout.split('\n').filter(Boolean) : [];
+  return lines.length === 1 ? lines[0] : null;
+}
+
+// The path that a pathspec could write under a read-only path, or null.
+// A pattern or pathspec magic could match one, so it counts. macOS disks
+// ignore letter case, so the compare does too.
+function pathTouches(top, dir, spec) {
+  if (spec.startsWith(':') || /[*?[\\]/.test(spec)) return spec;
+  const rel = relative(top, resolve(realpathSync(dir), spec)).split(sep).join('/').toLowerCase();
+  if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return null;
+  return READ_ONLY.some((p) => rel === '' || rel === p || rel.startsWith(`${p}/`) || p.startsWith(`${rel}/`)) ? spec : null;
+}
+
+class Unsure extends Error {}
+const need = (value) => {
+  if (value === null || value === undefined) throw new Unsure();
+  return value;
+};
+
+function switchChange(top, head, args) {
+  const p = need(parseOptions(args, SWITCH_OPTIONS));
+  const operands = [...p.operands, ...(p.paths ?? [])];
+  if (p.options.has('--orphan')) return firstDifference(top, head, EMPTY_TREE);
+  if (p.options.has('--create') || p.options.has('--force-create')) {
+    // With no start point, the new branch starts at HEAD: nothing changes.
+    return operands.length === 0 ? null : firstDifference(top, head, need(commitOf(top, operands[0])));
+  }
+  if (operands.length === 0) return null;
+  const guess = !p.options.has('--no-guess') && !p.options.has('--detach');
+  return firstDifference(top, head, need(targetOf(top, operands[0], guess)));
+}
+
+function checkoutChange(top, head, args, dir) {
+  const p = need(parseOptions(args, CHECKOUT_OPTIONS));
+  if (p.options.has('--pathspec-from-file')) throw new Unsure();
+  const touched = (paths) => paths.map((s) => pathTouches(top, dir, s)).find(Boolean) ?? null;
+  // "git checkout <branch> --" names no path: it is a switch.
+  if (p.paths !== null && p.paths.length > 0) return touched(p.paths);
+  const ops = p.operands;
+  if (p.options.has('-b') || p.options.has('-B') || p.options.has('--orphan')) {
+    return ops.length === 0 ? null : firstDifference(top, head, need(commitOf(top, ops[0])));
+  }
+  if (ops.length === 0) return null;
+  const ref = ops[0] === '-' ? '@{-1}' : ops[0];
+  const commit = commitOf(top, `refs/heads/${ref}`) ?? commitOf(top, ref);
+  if (commit) return ops.length === 1 ? firstDifference(top, head, commit) : touched(ops.slice(1));
+  // A single name that is no commit may be a remote branch git would track.
+  const remote = ops.length === 1 && !p.options.has('--no-guess') ? targetOf(top, ops[0], true) : null;
+  return remote ? firstDifference(top, head, remote) : touched(ops);
+}
+
+// --continue, --skip and --abort write the tree from the state a rebase
+// saved under .git/. A sandboxed command can write that state. This guard
+// runs outside the sandbox, so it reads none of it. Each one goes to the
+// owner. --quit, --edit-todo and --show-current-patch write no tree.
+const REBASE_RESUMES = ['--continue', '--skip', '--abort'];
+
+function rebaseResume(args) {
+  const p = parseOptions(args, REBASE_OPTIONS);
+  return p === null ? null : (REBASE_RESUMES.find((a) => p.options.has(a)) ?? null);
+}
+
+function rebaseChange(top, head, args) {
+  const p = need(parseOptions(args, REBASE_OPTIONS));
+  if (REBASE_ACTIONS.some((a) => p.options.has(a))) return null;
+  const ops = [...p.operands, ...(p.paths ?? [])];
+  if (ops.length > 2) throw new Unsure();
+  const root = p.options.has('--root');
+  let tip = need(head);
+  if (ops.length === 2) {
+    // git rebase <upstream> <branch> first switches to <branch>.
+    tip = need(targetOf(top, ops[1], false));
+    const moved = firstDifference(top, head, tip);
+    if (moved) return moved;
+  }
+  const upstream = root ? null : need(commitOf(top, ops[0] ?? '@{upstream}'));
+  const base = root ? null : need(mergeBase(top, upstream, tip));
+  let onto = upstream ?? EMPTY_TREE;
+  if (p.options.has('--onto')) onto = need(commitOf(top, p.options.get('--onto')));
+  else if (p.options.has('--keep-base')) onto = base;
+  // With no upstream named, git uses the fork point, which this check does
+  // not model, so the rebase counts as one that does work.
+  const forkPoint = p.options.has('--fork-point') || (ops.length === 0 && !p.options.has('--no-fork-point'));
+  const forced = [...p.options.keys()].some((o) => !REBASE_NOOP_SAFE.has(o));
+  // The upstream is already in the branch: git says it is up to date.
+  if (!forced && !forkPoint && onto === upstream && base === upstream) return null;
+  // The replayed commits rewrite any read-only path they changed.
+  return firstDifference(top, tip, onto) ?? replayTouches(top, [root ? tip : `${base}..${tip}`]);
+}
+
+function mergeBase(top, a, b) {
+  const r = gitAt(top, 'merge-base', a, b);
+  return r.status === 0 ? r.stdout.trim() : null;
+}
+
+const hasProgramGlobal = (globals) => globals.some((w) => PROGRAM_GLOBALS.some((o) => w === o || w.startsWith(`${o}=`)));
+
+// The git subcommand a segment runs, through any aliases when the word is
+// no builtin. Returns 'alias' when the aliases end in a shell command, a
+// tree writer or a word git does not know, or when config the lookup
+// cannot see could define the alias: a variable before git, an earlier
+// segment, or a global option such as -c or --git-dir.
+function treeSub(words, git, globals, cwd, alone, at) {
+  if (git.sub === undefined || BUILTINS.has(git.sub)) return git.sub;
+  if (!alone || at !== 0 || hasProgramGlobal(globals)) return 'alias';
+  const dir = gitDir(words, cwd);
+  if (dir === null) return 'alias';
+  let word = git.sub;
+  // git follows an alias to another alias, and skips options before it.
+  for (let depth = 0; depth < 10; depth += 1) {
+    const alias = gitAt(dir, 'config', '--get', `alias.${word}`);
+    // No alias: the word is a command git finds on PATH (git lfs).
+    if (alias.status !== 0) return depth === 0 ? git.sub : 'alias';
+    const value = alias.stdout.trim();
+    if (value.startsWith('!')) return 'alias';
+    const next = value.split(/\s+/).find((w) => !w.startsWith('-'));
+    if (next === undefined || TREE_WRITERS.has(next)) return 'alias';
+    if (BUILTINS.has(next)) return git.sub;
+    word = next;
+  }
+  return 'alias';
+}
+
+// alone: the segment is the whole command, with no expansion or
+// redirection, so git meets the state the guard reads and gets its words.
+function halfApplyVerdict(words, cwd, alone) {
+  const git = gitSub(words);
+  if (!git) return null;
+  const at = words.findIndex(isGit);
+  const globals = words.slice(at + 1, words.length - git.args.length - 1);
+  const sub = treeSub(words, git, globals, cwd, alone, at);
+  // The text of an alias does not show what runs, so it never goes to the
+  // owner.
+  if (sub === 'alias') return 'treeAlias';
+  if (!TREE_WRITERS.has(sub)) return null;
+  // A wrapper (xargs, echo), a variable or a global option could change
+  // the words, the tree or the subcommand git gets.
+  if (!alone || at !== 0 || hasProgramGlobal(globals) || git.args.some(dynamic)) return 'treeForm';
+  const dir = gitDir(words, cwd);
+  if (dir === null) return 'treeForm';
+  const state = repoState(dir);
+  if (state === 'outside' || state === 'git-dir') return null;
+  if (state === 'error') return 'halfApplyUnsure';
+  const resume = git.sub === 'rebase' ? rebaseResume(git.args) : null;
+  if (resume) return `rebaseResume:${resume}`;
+  try {
+    const top = gitAt(dir, 'rev-parse', '--show-toplevel');
+    if (top.status !== 0) return 'halfApplyUnsure';
+    const root = top.stdout.trim();
+    // An unborn HEAD has an empty tree.
+    const head = commitOf(root, 'HEAD') ?? (gitAt(root, 'symbolic-ref', '--quiet', 'HEAD').status === 0 ? EMPTY_TREE : null);
+    const change =
+      git.sub === 'switch' ? switchChange(root, need(head), git.args)
+        : git.sub === 'checkout' ? checkoutChange(root, need(head), git.args, dir)
+          : rebaseChange(root, head === EMPTY_TREE ? null : head, git.args);
+    return change ? `halfApply:${change}` : null;
+  } catch {
+    return 'halfApplyUnsure';
+  }
+}
+
+// These verdicts send the command to the owner, who runs it in their own
+// shell, where no guard runs. So one is returned only after every segment
+// and nested string has passed every other check: a command that another
+// rule refuses gets that rule's message, never the owner route.
+const OWNER_ROUTED = new Set(['hooksChanged', 'hooksBase', 'halfApply', 'halfApplyUnsure', 'rebaseResume']);
+const verdictKind = (why) => why.split(':')[0];
+
+// The owner runs the exact text in their own shell, with no guard, so it
+// must be one git command with literal words: no other command, no
+// expansion and no redirection.
+function plainGit(text) {
+  const parts = segments(text);
+  return parts.length === 1 && isGit(parts[0][0]) && !substitutesOrRedirects(text) && !/[<>]/.test(text);
+}
+
+// A shell that runs a string (sh -c, eval, or a shell reading a pipe)
+// makes the quoted text a command. Elsewhere a quoted "git switch main" is
+// only text, such as a commit message or a search pattern.
+const SHELLS = new Set([
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'yash', 'posh', 'tcsh', 'csh', 'fish', 'busybox',
+  'eval', 'script', 'watch', 'su', 'flock', 'parallel', 'ssh',
+]);
+const runsShell = (parts) => parts.some((words) => words.some((w) => SHELLS.has(w.split('/').pop())));
+// Commands whose quoted words are text: a message, a title or a pattern.
+// Any other program (python3 -c, node -e) may run its string.
+const TEXT_COMMANDS = new Set(['git', 'gh', 'grep', 'egrep', 'fgrep', 'rg', 'echo', 'printf']);
+const commandWord = (words) => (words.find((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) ?? '').split('/').pop();
+// The shell runs a $( ) or a backtick even inside double quotes, so a word
+// that holds one is never text. segments() drops the quote kind, so one
+// inside single quotes counts too: the guard fails closed there.
+const SUBSTITUTES = /\$\(|`/;
+// How deep the guard reads quoted command strings. Past it, a string that
+// may run fails closed.
+const MAX_DEPTH = 3;
+
+function gitVerdict(text, agentType, cwd) {
+  const owner = { verdict: null };
+  const parts = segments(text);
+  const context = { shell: runsShell(parts), alone: true, text: false };
+  const hard = scan(text, agentType, cwd, 0, owner, context);
+  if (hard) return hard;
+  if (owner.verdict && !plainGit(text)) return 'ownerAlone';
+  return owner.verdict;
+}
+
+// Checks a command and each quoted command string inside it. Returns the
+// first verdict that is not owner-routed; keeps the first owner-routed one.
+function scan(text, agentType, cwd, depth, owner, context) {
   let dir = cwd;
-  for (const words of segments(text)) {
+  const defer = (why) => {
+    if (!why || !OWNER_ROUTED.has(verdictKind(why))) return why;
+    owner.verdict ??= why;
+    return null;
+  };
+  const parts = segments(text);
+  // A shell in this string, such as sh at the end of a pipe inside a
+  // substitution, runs the quoted text of the other segments.
+  const shell = context.shell || runsShell(parts);
+  if (parts.some(excluded) && substitutesOrRedirects(text)) return 'shellForm';
+  // An earlier segment could move the refs a later switch is checked
+  // against, and an expansion could change its words.
+  const alone = context.alone && parts.length === 1 && !substitutesOrRedirects(text);
+  for (const words of parts) {
     dir = afterCd(words, dir);
+    // The shell removes quotes and backslashes before a program sees a
+    // name, so .e'n'v is .env. Check the words as the program gets them.
+    if (namesEnvFile(words.join(' '))) return 'env';
+    if (words.some((w) => KEY_WORD.test(w))) return 'key';
+    const ex = excluded(words);
+    if (ex && runsProgram(ex, words)) return 'runsProgram';
+    const pull = ex && pullVerdict(ex, words, dir);
+    if (pull) return pull;
+    const body = ex && bodyFileVerdict(ex, dir);
+    if (body) return body;
+    if (ex && mergeDeletesBranch(ex)) return 'mergeDelete';
+    if (writesRefs(words)) return 'refWrite';
+    const fetch = ex && fetchVerdict(ex);
+    if (fetch) return fetch;
+    const unpushed = ex && prUnpushedVerdict(ex, dir);
+    if (unpushed) return unpushed;
+    // Quoted text that names a push or a switch is no command: it neither
+    // half-applies nor goes to the owner.
+    const hooksChanged = ex && !context.text && defer(hooksChangedVerdict(ex, words, dir));
+    if (hooksChanged) return hooksChanged;
     if (bypassesHooks(words)) return 'hook';
     const hooks = hooksVerdict(words, dir);
     if (hooks) return hooks;
@@ -436,15 +1247,20 @@ function gitVerdict(text, agentType, cwd, depth = 0) {
     if (gh) return gh;
     const risky = gitRiskyOption(words);
     if (risky) return risky;
+    const half = !context.text && defer(halfApplyVerdict(words, dir, alone));
+    if (half) return half;
     if (grepReadsEnv(words)) return 'grep';
     if (searchReadsIgnored(words)) return 'ignored';
-    if (depth < 3) {
-      for (const w of words) {
-        if (/\s/.test(w)) {
-          const nested = gitVerdict(w, agentType, dir, depth + 1);
-          if (nested) return nested;
-        }
+    for (const w of words) {
+      const substitutes = SUBSTITUTES.test(w);
+      if (!substitutes && !/\s/.test(w)) continue;
+      const text = !substitutes && (context.text || (TEXT_COMMANDS.has(commandWord(words)) && !shell));
+      if (depth >= MAX_DEPTH) {
+        if (!text) return 'deepNesting';
+        continue;
       }
+      const nested = scan(w, agentType, dir, depth + 1, owner, { shell, alone, text });
+      if (nested) return nested;
     }
   }
   return null;
@@ -457,13 +1273,61 @@ const MESSAGES = {
     'To find where code loads the variables, search for dotenv or the variable name. ' +
     "To keep .env files out of a search, add --exclude='.env*'. " +
     'To mention the file name in a commit message, write the message to a file and use git commit -F <file>.',
+  key:
+    'this command names a key file: a name ending in .pem or .key. A private key or certificate is a secret, so no tool reads, prints or edits one. ' +
+    'Instead: name the variable or setting that points the code at the file. ' +
+    'To mention the file name in a commit message, write the message to a file and use git commit -F <file>.',
   hook:
     'this command bypasses a git hook (--no-verify, commit -n, or a change to core.hooksPath). ' +
     'Instead: fix what the hook reported and commit again. scripts/setup.sh is the one place that sets core.hooksPath.',
   hooksOff:
     "the kit's git hooks are off in this repository: core.hooksPath is not .githooks, so no secret scan or check would run. Instead: run sh scripts/setup.sh, then retry.",
   hooksUnknown:
-    'git commit and git push must name the repository path literally (no $VAR, $(...) or backticks after cd or git -C), so the guard can check that the kit\'s git hooks are on. Instead: use the literal path.',
+    "git commit, fetch, pull, push and ls-remote must name the repository path literally (no $VAR, $(...) or backticks after cd or git -C), so the guard can check the kit's git hooks. Instead: use the literal path.",
+  hooksChanged: (command) =>
+    `\`.githooks/\` differs from main, so this command would run hooks that main never reviewed. Instead: ask the owner to run \`${command}\` in their own shell.`,
+  hooksBase: (command) =>
+    'this command runs outside the sandbox, and the guard cannot check `.githooks/`: HEAD and origin/main have no merge base, or a git call failed. ' +
+    `Instead: ask the owner to run \`${command}\` in their own shell.`,
+  halfApply: (command, path) =>
+    `this command would change \`${path}\`, which the sandbox keeps read-only, so git would half-apply it. Instead: ask the owner to run \`${command}\` in their own shell.`,
+  halfApplyUnsure: (command) =>
+    'the guard cannot tell whether this command would change a path the sandbox keeps read-only (`.githooks/`, `.claude/settings.json`, `.claude/hooks/`, `.claude/agents/` and others), so git could half-apply it: a git call failed, a name did not resolve, or an option is unknown to the guard.' +
+    `Instead: ask the owner to run \`${command}\` in their own shell.`,
+  // The owner runs it outside the sandbox, on state the guard did not read,
+  // so the message names what the owner checks first.
+  rebaseResume: (command, action) =>
+    `git rebase ${action} acts on the state a rebase saved in .git/rebase-merge/ or .git/rebase-apply/. ` +
+    'A sandboxed command can write that state, so the guard does not read it. ' +
+    `Instead: ask the owner to run \`${command}\` in their own shell. ` +
+    (action === '--abort'
+      ? 'First the owner checks that orig-head there is the commit the branch held before the rebase. ' +
+        'They also check that head-name names that branch. git reflog shows both.'
+      : 'First the owner reads every line of the todo file there, pick and exec (x) lines included. ' +
+        'Each line must be a commit or a command they expect.'),
+  treeForm:
+    'a git switch, checkout or rebase must run as a command of its own, so the guard can check what it would change: git as the first word, literal words, and no other command in the line. ' +
+    'Outside single quotes it may hold none of $ ` { } * ? [ ] ( ) ~ ^ # < >, and no variable may come before git. It may not use git -c, --config-env, --exec-path, --git-dir, --work-tree or --bare. ' +
+    "Instead: run it that way, with git -C <path> for another folder, and quote a revision, such as 'HEAD~1'. " +
+    'To mention it in a commit message, write the message to a file and use git commit -F <file>.',
+  treeAlias:
+    'this command is a git alias, or may be one, and its text does not show what git will run: a shell command, a switch, a checkout or a rebase. Config that the guard cannot read (git -c, a variable, another command in the line) may define it. ' +
+    'Instead: run the git command the alias stands for, on its own. ' +
+    'To mention it in a commit message, write the message to a file and use git commit -F <file>.',
+  deepNesting:
+    'this command nests command strings more than 3 levels deep. ' +
+    'Such a string is a $( ), a backtick, or a quoted string that may run as a command. ' +
+    'The guard reads 3 levels, so it cannot check the command there. A $( or a backtick inside single quotes counts too. ' +
+    'Instead: run the inner command on its own, or write the text to a file and pass the file.',
+  ownerAlone:
+    'this command needs the owner, who runs it outside the sandbox with no guard, so it must be one git command on its own, with literal words and no redirection. ' +
+    'Instead: run the git command by itself, with git -C <path> for another folder. The guard then names it for the owner.',
+  fetch:
+    'git fetch runs outside the sandbox, and a refspec can rewrite any ref, origin/main included. Only git fetch, git fetch origin and git fetch origin <branch> pass, with --prune, -p, --quiet or -q. ' +
+    'Instead: run git fetch origin, then use origin/<branch>.',
+  prUnpushed:
+    'gh pr create pushes the branch itself when origin lacks HEAD, outside the sandbox and out of the guard\'s sight. ' +
+    'Instead: push the branch first with git push origin <your-branch>, then open the pull request.',
   push:
     'this force push names no branch, names HEAD or @, or names main or master. ' +
     'Instead: name the remote and your branch, for example git push origin --force-with-lease <your-branch>. Main and master are never force-pushed.',
@@ -493,6 +1357,29 @@ const MESSAGES = {
     'Instead: drop that flag. rg and git grep skip ignored files by default.',
   delete:
     'this push deletes main or master. Main and master are never deleted from the remote. Instead: delete only your own branch, for example git push origin --delete <your-branch>.',
+  runsProgram:
+    'this command runs outside the sandbox, and --upload-pack, --receive-pack, --exec (or a prefix of one), git ls-remote -u, git -c, --config-env, --exec-path or a variable set before the command can make git or gh run a program it names. ' +
+    'Instead: drop the option or the variable. The remote origin needs no program named.',
+  bodyFile:
+    "gh pr create and gh pr edit post a body file to GitHub from outside the sandbox, so the file must be a regular file under this repository's .review/ folder: no symlink, no -, no path outside it. " +
+    'Instead: write the body to .review/pr-body.md and pass --body-file .review/pr-body.md.',
+  refWrite:
+    "this command could move a remote-tracking ref, such as origin/main, that the guard's hooks check measures from: git update-ref, git replace, a symbolic-ref or branch -r that writes, a push to a repo other than origin or to a ref outside refs/heads/, or a path in .git/refs or packed-refs. " +
+    'Instead: let git fetch origin update the remote-tracking refs, and push only branches to origin, for example git push origin <your-branch>. ' +
+    'To mention such a name in a commit message, write the message to a file and use git commit -F <file>.',
+  bareRepo:
+    'this command runs outside the sandbox in a bare repository or inside a .git folder, whose config and hooks a sandboxed command can write. Instead: run it from the work tree of the project.',
+  mergeDelete:
+    'gh pr merge --delete-branch (-d) checks out the base branch and pulls outside the sandbox, so git would run the hooks in .githooks/. ' +
+    'Instead: merge with gh pr merge <number> --merge, then run git switch main and git pull --ff-only.',
+  mergeBody:
+    'gh pr merge posts no file (--body-file or -F). Instead: merge with gh pr merge <number> --merge, with no body file.',
+  pull:
+    'git pull runs outside the sandbox, so only a fast-forward of main from origin passes: git pull --ff-only, or git pull --ff-only origin main, with main checked out. ' +
+    'Instead: run git switch main, then git pull --ff-only. To bring main into your branch, run git fetch origin, then git rebase origin/main.',
+  shellForm:
+    'this command holds a command that runs outside the sandbox (git fetch, pull, push or ls-remote, or gh pr), so it may not use $ outside single quotes, backticks, <(...), >(...), a here-document, a redirection to a file, a subshell, or an unquoted { } * ? [ ] ~ ^ # that the shell would expand. ' +
+    'Instead: run each part as its own command, write each value literally, and quote any text that holds those characters. 2>&1, >/dev/null and 2>/dev/null are fine.',
   grep:
     'this recursive grep can read .env files and print their lines. ' +
     "Instead: add --exclude='.env*', which also covers .env.* and .envrc, or use rg or git grep, which skip files git ignores.",
@@ -500,6 +1387,8 @@ const MESSAGES = {
 
 export function verdict(command, agentType, cwd = process.cwd()) {
   if (namesEnvFile(command)) return 'env';
+  if (namesKeyFile(command)) return 'key';
+  if (NAMES_REF_STORE.test(command)) return 'refWrite';
   return gitVerdict(command, agentType, cwd);
 }
 
@@ -528,7 +1417,11 @@ function main() {
   if (typeof command !== 'string') unreadable();
   const cwd = typeof input?.cwd === 'string' ? input.cwd : process.cwd();
   const why = verdict(command, input?.agent_type, cwd);
-  if (why) refuse(MESSAGES[why]);
+  if (!why) return;
+  // A verdict may carry a detail after its kind: "halfApply:<path>".
+  const kind = verdictKind(why);
+  const detail = why.slice(kind.length + 1);
+  refuse(typeof MESSAGES[kind] === 'function' ? MESSAGES[kind](command, detail) : MESSAGES[kind]);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

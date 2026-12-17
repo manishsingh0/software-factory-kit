@@ -206,6 +206,28 @@ test('the same code pushed to a feature branch passes', { skip: SKIP }, () => {
   assert.equal(r.status, 0, r.stderr);
 });
 
+// The command guard lets git pull run only as a fast-forward of main, so
+// the advice must use commands that pass: fetch, then rebase.
+test('gap 2: a push to main behind the remote names fetch and rebase, not pull', { skip: SKIP }, () => {
+  const other = mkdtempSync(join(tmpdir(), 'kit-other-'));
+  try {
+    const run = (...args) => spawnSync('git', args, { cwd: other, env, encoding: 'utf8' });
+    // The clone has no core.hooksPath, so its own push runs no kit hook.
+    const ok = (r) => assert.equal(r.status, 0, r.stderr);
+    ok(run('clone', '-q', '-b', 'main', remote, '.'));
+    writeFileSync(join(other, 'remote-only.md'), '# Remote only\n');
+    ok(run('add', 'remote-only.md'));
+    ok(run('-c', 'user.name=Kit Test', '-c', 'user.email=kit-test@example.com', 'commit', '-q', '-m', 'Add a remote-only note'));
+    ok(run('push', '-q', 'origin', 'main'));
+  } finally {
+    rmSync(other, { recursive: true, force: true });
+  }
+  const r = git('push', '-q', 'origin', 'main');
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /Run git fetch origin, then git rebase origin\/main, then push again/);
+  assert.doesNotMatch(r.stderr, /git pull/);
+});
+
 // scripts/setup.sh, run in its own temporary repo with a fake claude
 // command on PATH, so the test controls the version it reports.
 function runSetup({ claudeVersion, executable, uname }) {

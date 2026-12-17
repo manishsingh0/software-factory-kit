@@ -20,6 +20,7 @@ Every docs/ file except docs/project.md, spec drafts and docs/technical-decision
 1. Read AGENTS.md, docs/project.md and docs/failures.md.
 2. Read the Status and Open sections of docs/decisions.md, and the next item in docs/plan.md.
 3. Run `git switch main`, then `git pull --ff-only`. Check that the tree is clean and main equals origin/main.
+4. Look for a change left in flight. Run `git branch --list` and `git ls-remote origin 'refs/heads/*'`. For each branch but main, run `gh pr view <branch> --json state,url`. If a branch or an open pull request of an unfinished change exists, resume it from its brief and notes file. Start no new change.
 
 ## The flow of one change
 
@@ -39,7 +40,7 @@ Every docs/ file except docs/project.md, spec drafts and docs/technical-decision
 9. With the builder's branch checked out, start a fresh pressure-tester. Give it the brief path, the evidence text, the changed paths from `git diff --name-status main...<branch>`, and the commits from `git log --name-status main..<branch>`.
 10. Wait for CI with `gh pr checks --watch`.
 11. At most one fix-up. Each pressure-test blocker and major, and a red first CI run, go into one fix-up brief, which the brief-reviewer checks. Commit it on main, then start the builder. A fresh pressure-tester checks the fix-up. A second fix-up is stop 3. CI still red after it is stop 4.
-12. Merge with `gh pr merge <number> --merge`. Prove main moved: `git ls-remote origin main` equals `gh pr view <number> --json mergeCommit -q .mergeCommit.oid`.
+12. Run `git switch main`: on a branch that changes `.githooks/`, the guard refuses `git ls-remote`. A branch may change a path the sandbox keeps read-only, such as `.githooks/`, `.claude/settings.json` or `.claude/agents/`. Then the guard refuses that switch too, and the owner runs it (rule 7). Merge with `gh pr merge <number> --merge`. Prove main moved: `git ls-remote origin main` equals `gh pr view <number> --json mergeCommit -q .mergeCommit.oid`.
 13. Run `git switch main`, then `git pull --ff-only`. Set the spec's status row to "built". Write one Status line in docs/decisions.md. Commit it and push it to main.
 
 ## The docs route
@@ -80,3 +81,4 @@ At a stop:
 4. Write each owner answer to docs/decisions.md in the same session, a free-text answer word for word.
 5. Before a blocker or major fix, read the cited source on disk and confirm the finding. Reject a claim that fails, with its evidence.
 6. Before each reply to the owner, list each ask in their latest message and check that each is met.
+7. Some guard refusals say "ask the owner to run" a command. Examples: a push of a branch that changes `.githooks/`, or a switch or rebase that changes a read-only path. When you get such a command, ask the owner to run it in their own shell. This is not stop 7. Then resume the work, such as the builder's pull request.
