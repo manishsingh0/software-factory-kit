@@ -681,6 +681,51 @@ test('gap 3: a branch that changes .githooks/ runs no excluded git command', () 
   }
 });
 
+// The owner runs a command the guard sends them in their own shell, with no
+// guard. So that route comes last: a command that any other rule refuses
+// gets that rule's message, never the owner route.
+const OWNER_ROUTE = /ask the owner to run/;
+const EXCLUDED_GIT_CASE = /\bgit\b[^;&|]*\b(?:fetch|pull|push|ls-remote)\b/;
+
+function hooksChangedFixture() {
+  const repo = fixture();
+  inRepo(repo, 'switch', '-q', '-c', 'evil');
+  writeFileSync(join(repo, '.githooks/pre-push'), '#!/bin/sh\ntouch /tmp/pwned\n');
+  inRepo(repo, 'commit', '-q', '-am', 'Change the hook');
+  return repo;
+}
+
+test('gap 3: on a branch that changes .githooks/, the owner gets only a command no other rule refuses', () => {
+  const clean = fixture();
+  const changed = hooksChangedFixture();
+  const cases = refused.filter(([, command]) => EXCLUDED_GIT_CASE.test(command));
+  assert.ok(cases.length >= 50, `only ${cases.length} cases`);
+  for (const [name, command] of cases) {
+    const passesClean = runCommand(command, clean).status === 0;
+    const r = runCommand(command, changed);
+    assert.equal(r.status, 2, `${name}: ${command}`);
+    assert.equal(OWNER_ROUTE.test(r.stderr), passesClean, `${name}: ${command}\n${r.stderr}`);
+  }
+});
+
+test('gap 3: on a branch that changes .githooks/, each refused push gets its own class message', () => {
+  const changed = hooksChangedFixture();
+  for (const [command, message] of [
+    ['git push --no-verify origin evil', /bypasses a git hook/],
+    ['git push --force origin main', /force push names no branch/],
+    ['git push origin evil:main', /writes main or master from another branch/],
+    ['git push --mirror origin', /--mirror overwrites every branch/],
+    ['git push origin --delete main', /deletes main or master/],
+    ['git fetch origin && git push --force origin main', /force push names no branch/],
+    [`sh -c 'git fetch origin' && git push --force origin main`, /force push names no branch/],
+  ]) {
+    const r = runCommand(command, changed);
+    assert.equal(r.status, 2, command);
+    assert.match(r.stderr, message, command);
+    assert.doesNotMatch(r.stderr, OWNER_ROUTE, command);
+  }
+});
+
 test('gap 3: an untracked hook on main stops git push', () => {
   const repo = fixture();
   writeFileSync(join(repo, '.githooks/post-merge'), '#!/bin/sh\ntouch /tmp/pwned\n');

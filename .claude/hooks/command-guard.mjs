@@ -807,9 +807,26 @@ function bodyFileVerdict(ex, dir) {
   return files.every((f) => underReview(f, dir)) ? null : 'bodyFile';
 }
 
-// Checks a command and each quoted command string inside it.
-function gitVerdict(text, agentType, cwd, depth = 0) {
+// These verdicts send the command to the owner, who runs it in their own
+// shell, where no guard runs. So one is returned only after every segment
+// and nested string has passed every other check: a command that another
+// rule refuses gets that rule's message, never the owner route.
+const OWNER_ROUTED = new Set(['hooksChanged', 'hooksBase']);
+
+function gitVerdict(text, agentType, cwd) {
+  const owner = { verdict: null };
+  return scan(text, agentType, cwd, 0, owner) ?? owner.verdict;
+}
+
+// Checks a command and each quoted command string inside it. Returns the
+// first verdict that is not owner-routed; keeps the first owner-routed one.
+function scan(text, agentType, cwd, depth, owner) {
   let dir = cwd;
+  const defer = (why) => {
+    if (!OWNER_ROUTED.has(why)) return why;
+    owner.verdict ??= why;
+    return null;
+  };
   const parts = segments(text);
   if (parts.some(excluded) && substitutesOrRedirects(text)) return 'shellForm';
   for (const words of parts) {
@@ -830,7 +847,7 @@ function gitVerdict(text, agentType, cwd, depth = 0) {
     if (fetch) return fetch;
     const unpushed = ex && prUnpushedVerdict(ex, dir);
     if (unpushed) return unpushed;
-    const hooksChanged = ex && hooksChangedVerdict(ex, words, dir);
+    const hooksChanged = ex && defer(hooksChangedVerdict(ex, words, dir));
     if (hooksChanged) return hooksChanged;
     if (bypassesHooks(words)) return 'hook';
     const hooks = hooksVerdict(words, dir);
@@ -846,7 +863,7 @@ function gitVerdict(text, agentType, cwd, depth = 0) {
     if (depth < 3) {
       for (const w of words) {
         if (/\s/.test(w)) {
-          const nested = gitVerdict(w, agentType, dir, depth + 1);
+          const nested = scan(w, agentType, dir, depth + 1, owner);
           if (nested) return nested;
         }
       }
