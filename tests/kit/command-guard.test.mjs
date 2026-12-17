@@ -1424,6 +1424,22 @@ test('a resume after a stop in a commit that changed a read-only path continues,
   assertResumeReadOnly(repo, 'git rebase --skip', '.githooks/pre-push');
 });
 
+test('a resume after an edit to the todo list that picks a read-only change is refused', () => {
+  const repo = stoppedRebase('--merge', { hook: 'none' });
+  // A commit outside the branch that changes the hook, picked by an edit
+  // of the todo list, as git rebase --edit-todo allows.
+  writeFileSync(join(repo, 'edited-hook.txt'), '#!/bin/sh\necho edited\n');
+  const blob = inRepo(repo, 'hash-object', '-w', 'edited-hook.txt');
+  rmSync(join(repo, 'edited-hook.txt'));
+  const index = { ...fixtureEnv, GIT_INDEX_FILE: join(TMP, `todo-index-${fixtures}`) };
+  const inIndex = (...args) => spawnSync('git', args, { cwd: repo, env: index, encoding: 'utf8' }).stdout.trim();
+  inIndex('read-tree', 'HEAD');
+  inIndex('update-index', '--cacheinfo', `100755,${blob},.githooks/pre-push`);
+  const picked = inRepo(repo, 'commit-tree', inIndex('write-tree'), '-p', 'HEAD', '-m', 'Change the hook elsewhere');
+  writeFileSync(join(repo, '.git/rebase-merge/git-rebase-todo'), `pick ${picked} # Change the hook elsewhere\n`);
+  assertResumeReadOnly(repo, 'git rebase --continue', '.githooks/pre-push');
+});
+
 test('a resume whose saved state is not as git writes it is refused, not sent to the owner', () => {
   const cases = [
     ['an abbreviated ID in orig-head', (state) => writeFileSync(join(state, 'orig-head'), `${readFileSync(join(state, 'orig-head'), 'utf8').slice(0, 7)}\n`)],
@@ -1435,20 +1451,22 @@ test('a resume whose saved state is not as git writes it is refused, not sent to
       symlinkSync('orig-head-target', join(state, 'orig-head'));
     }],
     ['a todo line with an abbreviated ID', (state) => {
-      const todo = join(state, 'git-rebase-todo');
-      writeFileSync(todo, readFileSync(todo, 'utf8').replace(/^pick ([0-9a-f]{7})[0-9a-f]+/m, 'pick $1'));
+      writeFileSync(join(state, 'git-rebase-todo'), `pick ${readFileSync(join(state, 'orig-head'), 'utf8').slice(0, 7)} # Add clash on feat\n`);
+    }],
+    ['onto as a pipe', (state) => {
+      rmSync(join(state, 'onto'));
+      assert.equal(spawnSync('mkfifo', [join(state, 'onto')]).status, 0);
     }],
     ['a todo exec line', (state) => writeFileSync(join(state, 'git-rebase-todo'), 'exec true\n')],
     ['both state folders', (state) => mkdirSync(join(state, '../rebase-apply'))],
   ];
+  // With no hook commit, valid state would pass, so each refusal comes
+  // from the planted state. --abort reads no todo list.
   for (const [name, plant] of cases) {
-    const repo = stoppedRebase('--merge', { hook: 'after' });
+    const repo = stoppedRebase('--merge', { hook: 'none' });
     plant(join(repo, '.git/rebase-merge'));
-    for (const action of ['--continue', '--skip', '--abort']) {
-      const r = runCommand(`git rebase ${action}`, repo);
-      assert.equal(r.status, 2, `${name} ${action}: ${r.stderr}`);
-      assert.doesNotMatch(r.stderr, OWNER_ROUTE, `${name} ${action}`);
-    }
+    const actions = name.includes('todo') ? ['--continue', '--skip'] : ['--continue', '--skip', '--abort'];
+    for (const action of actions) assertResumeUnsure(repo, `git rebase ${action}`);
   }
 });
 

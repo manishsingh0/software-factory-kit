@@ -32,9 +32,11 @@
 //      change a path the sandbox keeps read-only, such as .githooks/ or
 //      .claude/hooks/, so git would half-apply it; a switch, checkout or
 //      rebase that does not run alone, with literal words, as git's first
-//      word; git rebase --continue, --skip or --abort that the guard cannot
-//      read; and a command string nested more than 3 levels deep, past
-//      what the guard reads. A resume is never sent to the owner.
+//      word; git rebase --continue, --skip or --abort that would write a
+//      read-only path, end the rebase without the branch's change to one,
+//      or apply an autostash that changes one, or whose saved state the
+//      guard cannot read; and a command string nested more than 3 levels
+//      deep, past what the guard reads. A resume is never sent to the owner.
 // Classes 9 and 10 send some commands to the owner. That route comes last,
 // after every other check has passed, and only for one plain git command.
 // It reads the command text only, never a script the command runs, so a
@@ -43,7 +45,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -1088,18 +1090,24 @@ function rebaseFolder(top) {
 }
 
 // A state file's text. A link, a pipe or a file past STATE_MAX makes the
-// guard unsure; reading a pipe would hang it.
+// guard unsure; reading a pipe would hang it. The checks look at the file
+// that is open, so a swap after them changes nothing: O_NOFOLLOW refuses a
+// link and O_NONBLOCK keeps a pipe from blocking the open.
 function stateText(folder, name, optional = false) {
-  const path = join(folder.path, name);
-  let st;
+  let fd;
   try {
-    st = lstatSync(path);
+    fd = openSync(join(folder.path, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     if (optional && error.code === 'ENOENT') return null;
     throw new Unsure();
   }
-  if (!st.isFile() || st.size > STATE_MAX) throw new Unsure();
-  return readFileSync(path, 'utf8');
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > STATE_MAX) throw new Unsure();
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // A word that must be the full ID of a commit.
@@ -1219,12 +1227,16 @@ function resumeChange(top, tip, action, folder, origHead, onto) {
   // --skip first puts the index and the tree back to HEAD.
   const skipped = action === '--skip' ? firstDiff(indexEntries(top), readOnlyEntries(top, tip)) : null;
   if (skipped) return skipped;
+  // git rebase --edit-todo can pick any commit, so the todo list is read
+  // whether or not the branch changes a read-only path.
+  const left = folder.name === 'rebase-merge' ? todoTouches(top, stateText(folder, 'git-rebase-todo')) : null;
+  if (left) return left;
   const replayed = replayTouches(top, [origHead, `^${onto}`]);
   if (!replayed) return null;
   // --apply saves numbered patches, not a todo list, and the guard reads no
   // count: it cannot tell which commits remain.
   if (folder.name === 'rebase-apply') return replayed;
-  return todoTouches(top, stateText(folder, 'git-rebase-todo')) ?? droppedPath(top, onto, origHead, action === '--skip' ? readOnlyEntries(top, tip) : indexEntries(top));
+  return droppedPath(top, onto, origHead, action === '--skip' ? readOnlyEntries(top, tip) : indexEntries(top));
 }
 
 function rebaseChange(top, head, args) {
