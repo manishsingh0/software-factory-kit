@@ -1020,7 +1020,7 @@ test('gap 3: a switch, checkout or rebase that leaves the read-only paths alone 
   inRepo(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
   inRepo(repo, 'switch', '-q', 'feat');
   assertPasses(repo, 'git rebase origin/main');
-  assertRebaseResume(repo, 'git rebase --continue', '--continue');
+  assertPasses(repo, 'git rebase --continue');
   // A branch that changes .githooks/, already on top of origin/main: the
   // rebase has nothing to do.
   const ahead = fixture();
@@ -1262,12 +1262,16 @@ test('gap 3: a git alias for a switch, or a shell alias, is refused', () => {
   assertPasses(repo, 'git s2');
 });
 
-// The owner's rebase stops on a conflict, before a commit that changes a
-// hook. backend is --merge or --apply. With probe, main and feat share a
-// commit that adds probe.txt, a path no rebase commit touches, and
-// stash@{0} holds a change to probe.txt and an untracked probe-new.txt. It
-// is made on a clean feat before the rebase, so it holds no other path.
-function stoppedRebase(backend, { probe = false } = {}) {
+// A rebase stopped on a conflict in clash.txt. backend is --merge or
+// --apply. hook says where feat changes .githooks/pre-push: 'after' the
+// stop (a commit still to come), 'before' it (a commit the rebase has
+// already applied), or 'none'. With autostash, the rebase starts with
+// --autostash and these uncommitted changes, so git saves them in an
+// autostash. With probe, main and feat share a commit that adds
+// probe.txt, a path no rebase commit touches, and stash@{0} holds a change
+// to probe.txt and an untracked probe-new.txt. It is made on a clean feat
+// before the rebase, so it holds no other path.
+function stoppedRebase(backend, { probe = false, hook = 'after', autostash = null } = {}) {
   const repo = fixture();
   if (probe) {
     writeFileSync(join(repo, 'probe.txt'), 'probe\n');
@@ -1275,11 +1279,15 @@ function stoppedRebase(backend, { probe = false } = {}) {
     inRepo(repo, 'commit', '-q', '-m', 'Add probe');
   }
   inRepo(repo, 'switch', '-q', '-c', 'feat');
+  const changeHook = () => {
+    writeFileSync(join(repo, '.githooks/pre-push'), '#!/bin/sh\necho feat\n');
+    inRepo(repo, 'commit', '-q', '-am', 'Change the hook on feat');
+  };
+  if (hook === 'before') changeHook();
   writeFileSync(join(repo, 'clash.txt'), 'feat\n');
   inRepo(repo, 'add', 'clash.txt');
   inRepo(repo, 'commit', '-q', '-m', 'Add clash on feat');
-  writeFileSync(join(repo, '.githooks/pre-push'), '#!/bin/sh\necho feat\n');
-  inRepo(repo, 'commit', '-q', '-am', 'Change the hook on feat');
+  if (hook === 'after') changeHook();
   inRepo(repo, 'switch', '-q', 'main');
   writeFileSync(join(repo, 'clash.txt'), 'main\n');
   inRepo(repo, 'add', 'clash.txt');
@@ -1290,140 +1298,77 @@ function stoppedRebase(backend, { probe = false } = {}) {
     writeFileSync(join(repo, 'probe-new.txt'), 'new\n');
     inRepo(repo, 'stash', 'push', '-q', '-u');
   }
-  const stopped = spawnSync('git', ['rebase', backend, 'main'], { cwd: repo, env: fixtureEnv, encoding: 'utf8' });
+  for (const [path, text] of Object.entries(autostash ?? {})) writeFileSync(join(repo, path), text);
+  const start = ['rebase', backend, ...(autostash ? ['--autostash'] : []), 'main'];
+  const stopped = spawnSync('git', start, { cwd: repo, env: fixtureEnv, encoding: 'utf8' });
   assert.notEqual(stopped.status, 0, 'the rebase stops on a conflict');
   writeFileSync(join(repo, 'clash.txt'), 'both\n');
   inRepo(repo, 'add', 'clash.txt');
   return repo;
 }
 
-// git rebase --continue, --skip and --abort write the tree from the state a
-// rebase saved under .git/. A sandboxed command can write that state, and
-// the guard runs outside the sandbox, so the guard reads none of it: inside
-// a work tree, each one goes to the owner.
-function assertRebaseResume(repo, command, action) {
+// A resume the guard cannot read is refused with its own message, never
+// sent to the owner: no resume runs in the owner's shell.
+const RESUME_UNSURE = /the guard cannot tell whether `git rebase [^`]*` would change a path the sandbox keeps read-only.*Instead: run `git rebase --quit`/s;
+
+function assertResumeUnsure(repo, command) {
   const r = runCommand(command, repo);
   assert.equal(r.status, 2, `${command}: ${r.stderr}`);
-  const check =
-    (action === '--abort'
-      ? 'First the owner checks that orig-head there is the commit the branch held before the rebase. ' +
-        'They also check that head-name names that branch. git reflog shows both. '
-      : 'First the owner reads what the rebase will apply. ' +
-        'In .git/rebase-merge/, that is every line of the todo file, pick and exec (x) lines included. ' +
-        'In .git/rebase-apply/, it is each numbered patch, such as 0002, from the number in next to the number in last. ' +
-        'For each patch, they read the commit named on its first line, with git show, and the diff below that line. ' +
-        'Each todo line must be a commit or a command they expect, and each patch must name a commit and hold a change they expect. ') +
-    (action === '--continue'
-      ? 'git diff --cached must show only changes they expect. ' +
-        'The saved message, in .git/rebase-merge/message or .git/rebase-apply/final-commit, must be one they expect. '
-      : '') +
-    'If either folder holds an autostash file, git stash show -p --include-untracked with the ID in it must show only changes they expect.';
-  const message =
-    `git rebase ${action} acts on the state a rebase saved in .git/rebase-merge/ or .git/rebase-apply/. ` +
-    'A sandboxed command can write that state, so the guard does not read it. ' +
-    `Instead: ask the owner to run \`${command}\` in their own shell. ${check}`;
-  assert.ok(r.stderr.includes(message), `${command}: ${r.stderr}`);
+  assert.match(r.stderr, RESUME_UNSURE, command);
+  assert.doesNotMatch(r.stderr, OWNER_ROUTE, command);
 }
 
-test('gap 3: a rebase under way goes to the owner to continue, skip or abort', () => {
+test('a rebase under way that changes no read-only path continues, skips or aborts in the sandbox', () => {
   for (const backend of ['--merge', '--apply']) {
-    const repo = stoppedRebase(backend);
-    assertRebaseResume(repo, 'git rebase --continue', '--continue');
-    assertRebaseResume(repo, 'git rebase --skip', '--skip');
-    assertRebaseResume(repo, 'git rebase --abort', '--abort');
-    assertPasses(repo, 'git rebase --quit');
+    for (const action of ['--continue', '--skip', '--abort', '--quit']) {
+      assertPasses(stoppedRebase(backend, { hook: 'none' }), `git rebase ${action}`);
+    }
   }
   // Outside a work tree, git only prints an error.
   for (const action of ['--continue', '--skip', '--abort']) assertPasses(NEUTRAL, `git rebase ${action}`);
 });
 
-test('a rebase resume message names what the owner reads in each rebase folder', () => {
-  // --merge saves a todo file; --apply saves numbered patches and no todo.
-  // Each check is named for the actions where git acts on that state.
-  const checks = [
-    [/In \.git\/rebase-merge\/, that is every line of the todo file,/, ['--continue', '--skip']],
-    [/In \.git\/rebase-apply\/, it is each numbered patch, [^.]*from the number in next to the number in last\./, ['--continue', '--skip']],
-    [/For each patch, they read the commit named on its first line, with git show, and the diff below that line\./, ['--continue', '--skip']],
-    [/each patch must name a commit and hold a change they expect\./, ['--continue', '--skip']],
-    [/git diff --cached must show only changes they expect\./, ['--continue']],
-    [/The saved message, in \.git\/rebase-merge\/message or \.git\/rebase-apply\/final-commit, must be one they expect\./, ['--continue']],
-    [
-      /If either folder holds an autostash file, git stash show -p --include-untracked with the ID in it must show only changes they expect\./,
-      ['--continue', '--skip', '--abort'],
-    ],
-  ];
-  for (const backend of ['--merge', '--apply']) {
-    const repo = stoppedRebase(backend);
-    for (const action of ['--continue', '--skip', '--abort']) {
-      const r = runCommand(`git rebase ${action}`, repo);
-      assert.equal(r.status, 2, `${backend} ${action}: ${r.stderr}`);
-      for (const [text, actions] of checks) {
-        if (actions.includes(action)) assert.match(r.stderr, text, `${backend} ${action}`);
-        else assert.doesNotMatch(r.stderr, text, `${backend} ${action}`);
-      }
-    }
+test('a resume with an option or a word the guard does not know is refused, not sent to the owner', () => {
+  const repo = stoppedRebase('--merge', { hook: 'none' });
+  for (const command of ['git rebase --continue --no-such-option', 'git rebase --skip main', 'git rebase --cont --quiet', 'git rebase --s']) {
+    assertResumeUnsure(repo, command);
   }
 });
 
-// Why the owner reads each patch's diff, not only the commit on its first
-// line. git rebase --apply rebuilds a patch from that commit only while
-// .git/rebase-apply/rebasing exists. A sandboxed command can delete that
-// file, and then git applies the edited diff under the commit's message.
-test('a rebase with --apply applies an edited patch diff once the rebasing marker is gone', () => {
-  for (const marker of [true, false]) {
-    const repo = stoppedRebase('--apply');
-    const state = join(repo, '.git/rebase-apply');
-    assert.equal(readFileSync(join(state, 'next'), 'utf8').trim(), '1');
-    assert.equal(readFileSync(join(state, 'last'), 'utf8').trim(), '2');
-    const patch = join(state, '0002');
-    const text = readFileSync(patch, 'utf8');
-    assert.ok(text.includes('+echo feat\n'), text);
-    writeFileSync(patch, text.replace('+echo feat\n', '+echo edited\n'));
-    if (!marker) rmSync(join(state, 'rebasing'));
-    const resumed = spawnSync('git', ['rebase', '--continue'], { cwd: repo, env: { ...fixtureEnv, GIT_EDITOR: 'true' }, encoding: 'utf8' });
-    assert.equal(resumed.status, 0, resumed.stderr);
-    const landed = marker ? 'feat' : 'edited';
-    assert.equal(readFileSync(join(repo, '.githooks/pre-push'), 'utf8'), `#!/bin/sh\necho ${landed}\n`, `marker ${marker}`);
-    assert.equal(inRepo(repo, 'log', '-1', '--format=%s'), 'Change the hook on feat');
-  }
+test('a resume where git fails to read the repo is refused, not sent to the owner', () => {
+  const repo = stoppedRebase('--merge', { hook: 'none' });
+  // A config file git cannot parse makes every git call fail.
+  writeFileSync(join(repo, '.git/config'), '[core\n');
+  for (const action of ['--continue', '--skip', '--abort']) assertResumeUnsure(repo, `git rebase ${action}`);
+  // A switch there keeps its owner route.
+  const r = runCommand('git switch main', repo);
+  assert.match(r.stderr, HALF_UNKNOWN);
+  assert.match(r.stderr, OWNER_ROUTE);
 });
 
-// The cases below change rebase state as a sandboxed command could, then run
-// the owner's command. What lands is what the guard's message must name.
-// GIT_EDITOR=true keeps --continue from waiting on an editor.
+test('each check on the form of a switch, checkout or rebase still applies to a resume', () => {
+  const repo = stoppedRebase('--merge', { hook: 'none' });
+  assertRefusedNotOwner(repo, 'git rebase --continue && git status', TREE_FORM);
+  assertRefusedNotOwner(repo, 'git --git-dir=.git rebase --continue', TREE_FORM);
+  assertRefusedNotOwner(repo, 'GIT_EDITOR=true git rebase --continue', TREE_FORM);
+  assertRefusedNotOwner(repo, 'git -c alias.rc=rebase rc --continue', TREE_ALIAS);
+  // Each level wraps the last in double quotes, as the shell reads them.
+  const quoted = (s) => `"${s.replace(/[\\"$`]/g, (c) => `\\${c}`)}"`;
+  let shells = `bash -c 'git rebase --continue'`;
+  for (let level = 0; level < 3; level += 1) shells = `bash -c ${quoted(shells)}`;
+  assertRefusedNotOwner(repo, shells, DEEP_NESTING);
+});
+
+// The cases below change rebase state as a sandboxed command could, then
+// resume. GIT_EDITOR=true keeps --continue from waiting on an editor.
 function resumeRebase(repo, action) {
   const r = spawnSync('git', ['rebase', action], { cwd: repo, env: { ...fixtureEnv, GIT_EDITOR: 'true' }, encoding: 'utf8' });
   assert.equal(r.status, 0, `git rebase ${action}: ${r.stderr}`);
 }
 
-function gitIn(repo, { env: extra = {}, input } = {}, ...args) {
-  const r = spawnSync('git', args, { cwd: repo, env: { ...fixtureEnv, ...extra }, input, encoding: 'utf8' });
-  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
-  return r.stdout.trim();
-}
-
-test('a rebase with --apply applies the commit named on a patch first line, not the patch diff', () => {
-  const repo = stoppedRebase('--apply');
-  const state = join(repo, '.git/rebase-apply');
-  assert.ok(readdirSync(state).includes('rebasing'));
-  // A commit the rebase never held: HEAD plus planted.txt, built in a
-  // temporary index so the stopped rebase's index stays as it is.
-  const index = { GIT_INDEX_FILE: join(TMP, `planted-index-${fixtures}`) };
-  gitIn(repo, { env: index }, 'read-tree', 'HEAD');
-  const blob = gitIn(repo, { input: 'planted\n' }, 'hash-object', '-w', '--stdin');
-  gitIn(repo, { env: index }, 'update-index', '--add', '--cacheinfo', `100644,${blob},planted.txt`);
-  const tree = gitIn(repo, { env: index }, 'write-tree');
-  const planted = gitIn(repo, {}, 'commit-tree', tree, '-p', 'HEAD', '-m', 'Plant a file');
-  const patch = join(state, '0002');
-  const text = readFileSync(patch, 'utf8');
-  const named = text.match(/^From ([0-9a-f]+) /)[1];
-  assert.equal(inRepo(repo, 'log', '-1', '--format=%s', named), 'Change the hook on feat');
-  writeFileSync(patch, text.replace(`From ${named} `, `From ${planted} `));
-  resumeRebase(repo, '--continue');
-  assert.equal(readFileSync(join(repo, 'planted.txt'), 'utf8'), 'planted\n');
-  assert.equal(readFileSync(join(repo, '.githooks/pre-push'), 'utf8'), '#!/bin/sh\nexit 0\n');
-});
-
+// git rebase --continue commits the index with no pre-commit or
+// commit-msg hook, so a commit a resume writes can hold changes and a
+// message that no commit hook checked.
 test('rebase --continue commits staged changes the stopped commit does not hold', () => {
   for (const backend of ['--merge', '--apply']) {
     const repo = stoppedRebase(backend);
@@ -1480,7 +1425,7 @@ test('gap 3: text planted in a rebase state folder never reaches the guard', () 
   writeFileSync(join(repo, '.git/rebase-merge/orig-head'), `${head}\n`);
   writeFileSync(join(repo, '.git/rebase-merge/onto'), `--output=${join(out, 'probe')}\n`);
   for (const action of ['--continue', '--skip', '--abort']) {
-    assertRebaseResume(repo, `git rebase ${action}`, action);
+    assert.doesNotMatch(runCommand(`git rebase ${action}`, repo).stderr, OWNER_ROUTE, action);
   }
   // git would name the file probe..<sha>, so any file counts.
   assert.deepEqual(readdirSync(out), []);

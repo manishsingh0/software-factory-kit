@@ -32,9 +32,9 @@
 //      change a path the sandbox keeps read-only, such as .githooks/ or
 //      .claude/hooks/, so git would half-apply it; a switch, checkout or
 //      rebase that does not run alone, with literal words, as git's first
-//      word; git rebase --continue, --skip or --abort in a work tree, since
-//      the guard does not read their saved state; and a command string
-//      nested more than 3 levels deep, past what the guard reads.
+//      word; git rebase --continue, --skip or --abort that the guard cannot
+//      read; and a command string nested more than 3 levels deep, past
+//      what the guard reads. A resume is never sent to the owner.
 // Classes 9 and 10 send some commands to the owner. That route comes last,
 // after every other check has passed, and only for one plain git command.
 // It reads the command text only, never a script the command runs, so a
@@ -1044,15 +1044,25 @@ function checkoutChange(top, head, args, dir) {
   return remote ? firstDifference(top, head, remote) : touched(ops);
 }
 
-// --continue, --skip and --abort write the tree from the state a rebase
-// saved under .git/. A sandboxed command can write that state. This guard
-// runs outside the sandbox, so it reads none of it. Each one goes to the
-// owner. --quit, --edit-todo and --show-current-patch write no tree.
+// --continue, --skip and --abort resume a rebase from the state git saved
+// under .git/. They run in the sandbox, never in the owner's shell: there
+// a sandboxed command's writes to that state could run any program.
+// --quit, --edit-todo and --show-current-patch write no tree. git accepts
+// a unique prefix of a long option, so a word that may be the prefix of a
+// resume counts as one.
 const REBASE_RESUMES = ['--continue', '--skip', '--abort'];
 
-function rebaseResume(args) {
-  const p = parseOptions(args, REBASE_OPTIONS);
-  return p === null ? null : (REBASE_RESUMES.find((a) => p.options.has(a)) ?? null);
+const mayResume = (args) =>
+  args.some((w) => {
+    const name = w.split('=')[0];
+    return name.length >= 3 && name.startsWith('--') && REBASE_RESUMES.some((a) => a.startsWith(name));
+  });
+
+// git takes a resume only as the one word after git rebase.
+function resumeChange(args) {
+  const p = need(parseOptions(args, REBASE_OPTIONS));
+  if (args.length !== 1 || !REBASE_RESUMES.some((a) => p.options.has(a))) throw new Unsure();
+  return null;
 }
 
 function rebaseChange(top, head, args) {
@@ -1135,13 +1145,15 @@ function halfApplyVerdict(words, cwd, alone) {
   if (dir === null) return 'treeForm';
   const state = repoState(dir);
   if (state === 'outside' || state === 'git-dir') return null;
-  if (state === 'error') return 'halfApplyUnsure';
-  const resume = git.sub === 'rebase' ? rebaseResume(git.args) : null;
-  if (resume) return `rebaseResume:${resume}`;
+  // A resume the guard cannot read is refused, never sent to the owner.
+  const resume = git.sub === 'rebase' && mayResume(git.args);
+  const unsure = resume ? 'resumeUnsure' : 'halfApplyUnsure';
+  if (state === 'error') return unsure;
   try {
     const top = gitAt(dir, 'rev-parse', '--show-toplevel');
-    if (top.status !== 0) return 'halfApplyUnsure';
+    if (top.status !== 0) return unsure;
     const root = top.stdout.trim();
+    if (resume) return resumeChange(git.args);
     // An unborn HEAD has an empty tree.
     const head = commitOf(root, 'HEAD') ?? (gitAt(root, 'symbolic-ref', '--quiet', 'HEAD').status === 0 ? EMPTY_TREE : null);
     const change =
@@ -1150,7 +1162,7 @@ function halfApplyVerdict(words, cwd, alone) {
           : rebaseChange(root, head === EMPTY_TREE ? null : head, git.args);
     return change ? `halfApply:${change}` : null;
   } catch {
-    return 'halfApplyUnsure';
+    return unsure;
   }
 }
 
@@ -1158,7 +1170,7 @@ function halfApplyVerdict(words, cwd, alone) {
 // shell, where no guard runs. So one is returned only after every segment
 // and nested string has passed every other check: a command that another
 // rule refuses gets that rule's message, never the owner route.
-const OWNER_ROUTED = new Set(['hooksChanged', 'hooksBase', 'halfApply', 'halfApplyUnsure', 'rebaseResume']);
+const OWNER_ROUTED = new Set(['hooksChanged', 'hooksBase', 'halfApply', 'halfApplyUnsure']);
 const verdictKind = (why) => why.split(':')[0];
 
 // The owner runs the exact text in their own shell, with no guard, so it
@@ -1266,6 +1278,17 @@ function scan(text, agentType, cwd, depth, owner, context) {
   return null;
 }
 
+// The way out of a resume the guard refuses. --quit ends the rebase, keeps
+// an autostash in the stash list and writes no file; the branch still
+// points where it did before the rebase. git switch would refuse the
+// stopped step's local changes, so checkout -f drops them; the guard checks
+// that checkout like any other, and sends it to the owner when it changes
+// a read-only path.
+const RESUME_WAY_OUT =
+  'Instead: run `git rebase --quit`. It ends the rebase, keeps any autostash in the stash list, and leaves the branch where it was before the rebase. ' +
+  'Then run `git checkout -f <branch>` to drop the stopped step and return to the branch; the guard sends that command to the owner when it changes a read-only path. ' +
+  'Then tell the lead which resume was refused and why.';
+
 const MESSAGES = {
   env:
     'this command names a .env file, or a file ending in .env, other than .env.example. No tool reads, prints or edits a .env file. ' +
@@ -1294,29 +1317,10 @@ const MESSAGES = {
   halfApplyUnsure: (command) =>
     'the guard cannot tell whether this command would change a path the sandbox keeps read-only (`.githooks/`, `.claude/settings.json`, `.claude/hooks/`, `.claude/agents/` and others), so git could half-apply it: a git call failed, a name did not resolve, or an option is unknown to the guard.' +
     `Instead: ask the owner to run \`${command}\` in their own shell.`,
-  // The owner runs it outside the sandbox, on state the guard did not read,
-  // so the message names what the owner checks first. With --apply, git
-  // builds a patch from the commit on its first line while
-  // .git/rebase-apply/rebasing exists, and from its diff once that file is
-  // gone. --continue commits the index with the saved message. Each action
-  // applies the stash an autostash file names when the rebase ends.
-  rebaseResume: (command, action) =>
-    `git rebase ${action} acts on the state a rebase saved in .git/rebase-merge/ or .git/rebase-apply/. ` +
-    'A sandboxed command can write that state, so the guard does not read it. ' +
-    `Instead: ask the owner to run \`${command}\` in their own shell. ` +
-    (action === '--abort'
-      ? 'First the owner checks that orig-head there is the commit the branch held before the rebase. ' +
-        'They also check that head-name names that branch. git reflog shows both. '
-      : 'First the owner reads what the rebase will apply. ' +
-        'In .git/rebase-merge/, that is every line of the todo file, pick and exec (x) lines included. ' +
-        'In .git/rebase-apply/, it is each numbered patch, such as 0002, from the number in next to the number in last. ' +
-        'For each patch, they read the commit named on its first line, with git show, and the diff below that line. ' +
-        'Each todo line must be a commit or a command they expect, and each patch must name a commit and hold a change they expect. ') +
-    (action === '--continue'
-      ? 'git diff --cached must show only changes they expect. ' +
-        'The saved message, in .git/rebase-merge/message or .git/rebase-apply/final-commit, must be one they expect. '
-      : '') +
-    'If either folder holds an autostash file, git stash show -p --include-untracked with the ID in it must show only changes they expect.',
+  resumeUnsure: (command) =>
+    `the guard cannot tell whether \`${command}\` would change a path the sandbox keeps read-only (\`.githooks/\`, \`.claude/settings.json\`, \`.claude/hooks/\`, \`.claude/agents/\` and others): ` +
+    'a git call failed, an option is unknown to the guard, or the saved rebase state is not as git writes it. A resume runs only in the sandbox, never in the owner\'s shell. ' +
+    RESUME_WAY_OUT,
   treeForm:
     'a git switch, checkout or rebase must run as a command of its own, so the guard can check what it would change: git as the first word, literal words, and no other command in the line. ' +
     'Outside single quotes it may hold none of $ ` { } * ? [ ] ( ) ~ ^ # < >, and no variable may come before git. It may not use git -c, --config-env, --exec-path, --git-dir, --work-tree or --bare. ' +
