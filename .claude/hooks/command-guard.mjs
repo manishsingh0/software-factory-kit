@@ -17,7 +17,8 @@
 //   6. a command that runs outside the sandbox (sandbox.excludedCommands)
 //      and could run a program the guard cannot see: git --upload-pack,
 //      --receive-pack, --exec or ls-remote -u, or a substitution or a
-//      redirection to a file anywhere in the same command.
+//      redirection to a file anywhere in the same command;
+//   7. a git pull other than a fast-forward of main from origin, on main.
 // It reads the command text only, never a script the command runs, so a
 // committed script may still load .env or set core.hooksPath.
 // Node built-ins only. Exit 2 blocks the call and hands stderr to Claude Code.
@@ -302,24 +303,57 @@ function gitRiskyOption(words) {
 // backticks) can't be checked from the text, so commit and push refuse it.
 const dynamic = (path) => /[$`]/.test(path);
 
-function hooksVerdict(words, cwd) {
+// The folder a git command acts on: the working directory, or the path
+// after git -C. null when the shell fills it in.
+function gitDir(words, cwd) {
   const g = words.findIndex(isGit);
-  if (g < 0) return null;
   let dir = cwd;
   let i = g + 1;
   while (i < words.length && words[i].startsWith('-')) {
     if (words[i] === '-C' && words[i + 1] !== undefined) dir = dir === null || dynamic(words[i + 1]) ? null : resolve(dir, words[i + 1]);
     i += GLOBAL_WITH_ARG.has(words[i]) ? 2 : 1;
   }
-  if (words[i] !== 'commit' && words[i] !== 'push') return null;
-  if (dir === null) return 'hooksUnknown';
-  // Variables an outer git sets would point these reads at another repo.
+  return dir;
+}
+
+// Runs git in dir. Variables an outer git sets would point it at another repo.
+function gitAt(dir, ...args) {
   const env = { ...process.env };
-  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX']) delete env[name];
-  const git = (...args) => spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', env });
-  const inside = git('rev-parse', '--is-inside-work-tree');
-  if (inside.status !== 0 || inside.stdout.trim() !== 'true') return null;
-  return git('config', '--get', 'core.hooksPath').stdout.trim() === '.githooks' ? null : 'hooksOff';
+  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete env[name];
+  return spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', env });
+}
+
+const insideWorkTree = (dir) => {
+  const r = gitAt(dir, 'rev-parse', '--is-inside-work-tree');
+  return r.status === 0 && r.stdout.trim() === 'true';
+};
+
+function hooksVerdict(words, cwd) {
+  const git = gitSub(words);
+  if (!git || (git.sub !== 'commit' && git.sub !== 'push')) return null;
+  const dir = gitDir(words, cwd);
+  if (dir === null) return 'hooksUnknown';
+  if (!insideWorkTree(dir)) return null;
+  return gitAt(dir, 'config', '--get', 'core.hooksPath').stdout.trim() === '.githooks' ? null : 'hooksOff';
+}
+
+// Class 7. git pull runs outside the sandbox. A pull that makes a merge
+// commit runs pre-merge-commit, and so the whole check, outside it. A pull
+// of any branch but main checks out that branch's .githooks/ and runs its
+// post-merge hook. So only a fast-forward of main from origin passes, with
+// main checked out.
+const PULL_OPTIONS = new Set(['--ff-only', '-q', '--quiet']);
+
+function pullVerdict(ex, words, cwd) {
+  if (ex.tool !== 'git' || ex.sub !== 'pull') return null;
+  const options = ex.args.filter((w) => w.startsWith('-'));
+  const repos = ex.args.filter((w) => !w.startsWith('-'));
+  if (!options.includes('--ff-only') || options.some((w) => !PULL_OPTIONS.has(w))) return 'pull';
+  if (repos.length !== 0 && (repos.length !== 2 || repos[0] !== 'origin' || repos[1] !== 'main')) return 'pull';
+  const dir = gitDir(words, cwd);
+  if (dir === null) return 'pull';
+  const branch = gitAt(dir, 'symbolic-ref', '--quiet', '--short', 'HEAD');
+  return branch.status === 0 && branch.stdout.trim() === 'main' ? null : 'pull';
 }
 
 // The working directory after a cd segment: null when the shell fills it in.
@@ -516,6 +550,8 @@ function gitVerdict(text, agentType, cwd, depth = 0) {
     dir = afterCd(words, dir);
     const ex = excluded(words);
     if (ex && runsProgram(ex, words)) return 'runsProgram';
+    const pull = ex && pullVerdict(ex, words, dir);
+    if (pull) return pull;
     if (bypassesHooks(words)) return 'hook';
     const hooks = hooksVerdict(words, dir);
     if (hooks) return hooks;
@@ -585,6 +621,9 @@ const MESSAGES = {
   runsProgram:
     'this command runs outside the sandbox, and --upload-pack, --receive-pack, --exec (or a prefix of one), git ls-remote -u, git -c, --config-env, --exec-path or a variable set before the command can make git or gh run a program it names. ' +
     'Instead: drop the option or the variable. The remote origin needs no program named.',
+  pull:
+    'git pull runs outside the sandbox, so only a fast-forward of main from origin passes: git pull --ff-only, or git pull --ff-only origin main, with main checked out. ' +
+    'Instead: run git switch main, then git pull --ff-only. To bring main into your branch, run git fetch origin, then git rebase origin/main.',
   shellForm:
     'this command holds a command that runs outside the sandbox (git fetch, pull, push or ls-remote, or gh pr), so it may not use $(...), backticks, $\'...\', <(...), >(...), a here-document or a redirection to a file. ' +
     'Instead: run each part as its own command and write each value literally. 2>&1, >/dev/null and 2>/dev/null are fine.',

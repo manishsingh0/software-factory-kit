@@ -3,7 +3,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -149,6 +149,14 @@ const refused = [
   ['gap 1: git --config-env on an excluded command', 'git --config-env=core.sshCommand=X ls-remote origin main'],
   ['gap 1: a variable set before an excluded git command', `GIT_SSH_COMMAND='touch /tmp/x' git push origin feat`],
   ['gap 1: a variable set through env before an excluded gh command', 'env GH_PAGER=x gh pr view 3'],
+  // Gap 2: git pull runs only as a fast-forward of main from origin.
+  ['gap 2: a merge-commit pull of a local branch', 'git pull --no-ff --no-edit . feat'],
+  ['gap 2: a bare pull', 'git pull'],
+  ['gap 2: a rebasing pull', 'git pull --rebase origin main'],
+  ['gap 2: --ff-only overridden by --no-ff', 'git pull --ff-only --no-ff . feat'],
+  ['gap 2: a fast-forward pull of a local branch', 'git pull --ff-only . evil'],
+  ['gap 2: a fast-forward pull of a pull request ref', 'git pull --ff-only origin pull/7/head'],
+  ['gap 2: a fast-forward pull of another remote branch', 'git pull --ff-only origin feat'],
 ];
 
 const passed = [
@@ -355,6 +363,52 @@ test('the refusal names the safe route for each class', () => {
   assert.match(runCommand('git push origin feature-x:main').stderr, /pull request/);
   assert.match(runCommand('gh pr merge 12 --admin').stderr, /--admin/);
   assert.match(runCommand('rg -uu KEY').stderr, /ignored files/);
+});
+
+// Fixture repositories for the cases that depend on the repo's state. Each
+// test builds its own, so the tests run in any order. A fixture has one
+// commit on main with .githooks/pre-push and .review/pr-body.md, its hooks
+// are on, and refs/remotes/origin/main points at main unless originMain is
+// false. No real remote exists: the guard only reads the repo.
+const fixtureEnv = { ...env, GIT_AUTHOR_NAME: 'Kit Test', GIT_AUTHOR_EMAIL: 'kit-test@example.com', GIT_COMMITTER_NAME: 'Kit Test', GIT_COMMITTER_EMAIL: 'kit-test@example.com' };
+function inRepo(cwd, ...args) {
+  const r = spawnSync('git', args, { cwd, env: fixtureEnv, encoding: 'utf8' });
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+let fixtures = 0;
+function fixture({ originMain = true } = {}) {
+  fixtures += 1;
+  const dir = join(TMP, `fixture-${fixtures}`);
+  mkdirSync(join(dir, '.githooks'), { recursive: true });
+  mkdirSync(join(dir, '.review'));
+  writeFileSync(join(dir, '.githooks/pre-push'), '#!/bin/sh\nexit 0\n');
+  writeFileSync(join(dir, '.gitignore'), '.review/\n');
+  writeFileSync(join(dir, '.review/pr-body.md'), '# Body\n');
+  inRepo(dir, 'init', '-q', '-b', 'main');
+  inRepo(dir, 'add', '-A');
+  inRepo(dir, 'commit', '-q', '-m', 'Start');
+  inRepo(dir, 'config', 'core.hooksPath', '.githooks');
+  if (originMain) inRepo(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  return dir;
+}
+
+test('gap 2: a fast-forward pull of main passes on main', () => {
+  const repo = fixture();
+  for (const command of ['git pull --ff-only', 'git pull --ff-only origin main', 'git pull -q --ff-only', 'git pull --ff-only --quiet origin main']) {
+    const r = runCommand(command, repo);
+    assert.equal(r.status, 0, `${command}: ${r.stderr}`);
+  }
+});
+
+test('gap 2: a fast-forward pull is refused on a branch other than main', () => {
+  const repo = fixture();
+  inRepo(repo, 'switch', '-q', '-c', 'feat');
+  for (const command of ['git pull --ff-only', 'git pull --ff-only origin main']) {
+    const r = runCommand(command, repo);
+    assert.equal(r.status, 2, command);
+    assert.match(r.stderr, /fast-forward of main.*Instead: run git switch main, then git pull --ff-only/s);
+  }
 });
 
 test('gap 1: each refusal says why and names the safe route', () => {
