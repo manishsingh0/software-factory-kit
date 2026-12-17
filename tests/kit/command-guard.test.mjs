@@ -893,10 +893,11 @@ test('gap 1: each refusal says why and names the safe route', () => {
   assert.match(runCommand('gh pr view 3 > /tmp/x').stderr, /runs outside the sandbox.*Instead: run each part as its own command/s);
 });
 
-// Gap 3: the sandbox keeps .githooks/, .claude/settings.json and
-// .claude/hooks/ read-only. A switch, checkout or rebase that would change
-// one of them half-applies: git cannot replace the file, yet exits 0 and
-// moves HEAD. So the guard sends such a command to the owner.
+// Gap 3: the sandbox keeps .githooks/, .claude/settings.json,
+// .claude/hooks/, .claude/agents/ and some other paths read-only. A switch,
+// checkout or rebase that would change one of them half-applies: git cannot
+// replace the file, yet exits 0 and moves HEAD. So the guard sends such a
+// command to the owner.
 const HALF_UNKNOWN = /the guard cannot tell whether this command would change/;
 
 function assertHalfApplied(repo, command, path) {
@@ -1090,21 +1091,72 @@ test('gap 3: a switch, checkout or rebase with another command, an expansion or 
     // These point git at another tree or set an alias for one command.
     'GIT_WORK_TREE=/tmp git switch main',
     'git --work-tree=/tmp switch main',
-    'git -c alias.sw=switch sw hooks',
+    'git switch -c new "$START"',
   ]) {
     assertRefusedNotOwner(repo, command, TREE_FORM);
   }
+  assertRefusedNotOwner(repo, 'git -c alias.sw=switch sw hooks', TREE_ALIAS);
+  // The refusal names the characters, and the way past for a revision.
+  assert.match(runCommand('git checkout HEAD^ -- x', repo).stderr, /\^.*quote a revision, such as 'HEAD~1'/s);
+});
+
+test('gap 3: a switch inside any shell or shell runner is checked', () => {
+  const repo = fixture();
+  branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
+  for (const command of [
+    `tcsh -c 'git switch hooks'`,
+    `csh -c 'git switch hooks'`,
+    `fish -c 'git switch hooks'`,
+    `watch -n1 'git switch hooks'`,
+    `script -q -c 'git switch hooks' /dev/null`,
+    `flock /tmp/l -c 'git switch hooks'`,
+    `python3 -c 'import os; os.system("git switch hooks")'`,
+  ]) {
+    const r = runCommand(command, repo);
+    assert.equal(r.status, 2, `${command}: ${r.stderr}`);
+    assert.doesNotMatch(r.stderr, OWNER_ROUTE, command);
+  }
+});
+
+test('gap 3: text that names a push, outside a shell command, is no push', () => {
+  const repo = hooksChangedFixture();
+  assertPasses(repo, 'git commit -m "Tell the lead to run git push origin x"');
+  const r = runCommand('gh pr edit 3 --title "Guard each git push origin feat" --body-file .review/pr-body.md', repo);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('gap 3: a switch in a repo with many files is still checked, not sent to the owner', () => {
+  const repo = fixture();
+  writeFileSync(join(repo, 'one.txt'), 'one\n');
+  const blob = inRepo(repo, 'hash-object', '-w', 'one.txt');
+  const lines = Array.from({ length: 20000 }, (_, i) => `100644 ${blob}\tmany/folder-${Math.floor(i / 100)}/file-${i}.txt`).join('\n');
+  const add = spawnSync('git', ['update-index', '--index-info'], { cwd: repo, env: fixtureEnv, input: `${lines}\n`, encoding: 'utf8' });
+  assert.equal(add.status, 0, add.stderr);
+  inRepo(repo, 'commit', '-q', '-m', 'Add many files');
+  inRepo(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  pushedBranch(repo, 'feat');
+  assertPasses(repo, 'git switch main');
+  assertPasses(repo, 'git rebase origin/main');
+  branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
+  assertHalfApplied(repo, 'git switch hooks', '.githooks/pre-push');
 });
 
 test('gap 3: the owner gets only one plain git command', () => {
   const repo = hooksChangedFixture();
   branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho other\n');
   inRepo(repo, 'switch', '-q', 'evil');
-  for (const command of ['git push origin evil && echo done', 'git fetch origin; echo hi', 'git push origin evil 2>&1', `sh -c 'git push origin evil'`, `sh -c 'git switch hooks'`, `echo 'git switch main' | sh`]) {
+  for (const [command, message] of [
+    ['git push origin evil && echo done', OWNER_ALONE],
+    ['git fetch origin; echo hi', OWNER_ALONE],
+    ['git push origin evil 2>&1', OWNER_ALONE],
+    [`sh -c 'git push origin evil'`, OWNER_ALONE],
+    [`sh -c 'git switch hooks'`, OWNER_ALONE],
+    [`echo 'git switch main' | sh`, TREE_FORM],
+  ]) {
     const r = runCommand(command, repo);
     assert.equal(r.status, 2, command);
     assert.doesNotMatch(r.stderr, OWNER_ROUTE, `${command}: ${r.stderr}`);
-    assert.match(r.stderr, /must (be one git command|run as a command) of its own|on its own/, `${command}: ${r.stderr}`);
+    assert.match(r.stderr, message, `${command}: ${r.stderr}`);
   }
   assertHooksRefused(repo, 'git push origin evil');
 });
@@ -1123,19 +1175,38 @@ test('gap 3: git checkout <branch> -- with no path is a switch', () => {
   assertHalfApplied(repo, 'git checkout -b new hooks --', '.githooks/pre-push');
 });
 
-test('gap 3: a git alias for a switch is checked', () => {
+// The text of an alias does not show what runs, so the owner never gets one.
+const TREE_ALIAS = /is a git alias.*Instead: run the git command the alias stands for/s;
+
+test('gap 3: a git alias for a switch, or a shell alias, is refused', () => {
   const repo = fixture();
   branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
   inRepo(repo, 'config', 'alias.sw', 'switch');
+  inRepo(repo, 'config', 'alias.a', 'b');
+  inRepo(repo, 'config', 'alias.b', 'switch');
+  inRepo(repo, 'config', 'alias.p', '-p switch');
+  inRepo(repo, 'config', 'alias.run', '!sh -c true');
   inRepo(repo, 'config', 'alias.st', 'status');
-  const r = runCommand('git sw hooks', repo);
-  assert.equal(r.status, 2);
-  assert.match(r.stderr, HALF_UNKNOWN);
-  assert.match(r.stderr, /Instead: ask the owner to run `git sw hooks` in their own shell/);
+  inRepo(repo, 'config', 'alias.s2', 'st');
+  for (const command of [
+    'git sw hooks',
+    'git a hooks',
+    'git p hooks',
+    'git run',
+    // Config the guard's lookup would not see.
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=switch git x hooks',
+    `git --git-dir=${join(repo, '.git')} sw hooks`,
+    'export HOME=/tmp; git x hooks',
+  ]) {
+    assertRefusedNotOwner(repo, command, TREE_ALIAS);
+  }
   assertPasses(repo, 'git st');
+  assertPasses(repo, 'git s2');
 });
 
-test('gap 3: a rebase under way is checked before it continues, skips or aborts', () => {
+// The owner's rebase stops on a conflict, before a commit that changes a
+// hook. backend is --merge or --apply.
+function stoppedRebase(backend) {
   const repo = fixture();
   inRepo(repo, 'switch', '-q', '-c', 'feat');
   writeFileSync(join(repo, 'clash.txt'), 'feat\n');
@@ -1148,15 +1219,21 @@ test('gap 3: a rebase under way is checked before it continues, skips or aborts'
   inRepo(repo, 'add', 'clash.txt');
   inRepo(repo, 'commit', '-q', '-m', 'Add clash on main');
   inRepo(repo, 'switch', '-q', 'feat');
-  // The owner's rebase stops on the clash, before the hook commit.
-  const stopped = spawnSync('git', ['rebase', 'main'], { cwd: repo, env: fixtureEnv, encoding: 'utf8' });
+  const stopped = spawnSync('git', ['rebase', backend, 'main'], { cwd: repo, env: fixtureEnv, encoding: 'utf8' });
   assert.notEqual(stopped.status, 0, 'the rebase stops on a conflict');
   writeFileSync(join(repo, 'clash.txt'), 'both\n');
   inRepo(repo, 'add', 'clash.txt');
-  assertHalfApplied(repo, 'git rebase --continue', '.githooks/pre-push');
-  assertHalfApplied(repo, 'git rebase --skip', '.githooks/pre-push');
-  assertHalfApplied(repo, 'git rebase --abort', '.githooks/pre-push');
-  assertPasses(repo, 'git rebase --quit');
+  return repo;
+}
+
+test('gap 3: a rebase under way is checked before it continues, skips or aborts', () => {
+  for (const backend of ['--merge', '--apply']) {
+    const repo = stoppedRebase(backend);
+    assertHalfApplied(repo, 'git rebase --continue', '.githooks/pre-push');
+    assertHalfApplied(repo, 'git rebase --skip', '.githooks/pre-push');
+    assertHalfApplied(repo, 'git rebase --abort', '.githooks/pre-push');
+    assertPasses(repo, 'git rebase --quit');
+  }
 });
 
 test('gap 3: a rebase that an option forces is checked even when up to date', () => {
