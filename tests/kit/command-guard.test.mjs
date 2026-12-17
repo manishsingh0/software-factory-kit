@@ -3,7 +3,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1020,7 +1020,7 @@ test('gap 3: a switch, checkout or rebase that leaves the read-only paths alone 
   inRepo(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
   inRepo(repo, 'switch', '-q', 'feat');
   assertPasses(repo, 'git rebase origin/main');
-  assertPasses(repo, 'git rebase --continue');
+  assertRebaseResume(repo, 'git rebase --continue', '--continue');
   // A branch that changes .githooks/, already on top of origin/main: the
   // rebase has nothing to do.
   const ahead = fixture();
@@ -1226,14 +1226,43 @@ function stoppedRebase(backend) {
   return repo;
 }
 
-test('gap 3: a rebase under way is checked before it continues, skips or aborts', () => {
+// git rebase --continue, --skip and --abort write the tree from the state a
+// rebase saved under .git/. A sandboxed command can write that state, and
+// the guard runs outside the sandbox, so the guard reads none of it: inside
+// a work tree, each one goes to the owner.
+function assertRebaseResume(repo, command, action) {
+  const r = runCommand(command, repo);
+  assert.equal(r.status, 2, `${command}: ${r.stderr}`);
+  const message =
+    `git rebase ${action} acts on the state that a rebase saved under .git/. A sandboxed command can write that state, so the guard does not read it, and git could half-apply a path the sandbox keeps read-only. ` +
+    `Instead: ask the owner to run \`${command}\` in their own shell.`;
+  assert.ok(r.stderr.includes(message), `${command}: ${r.stderr}`);
+}
+
+test('gap 3: a rebase under way goes to the owner to continue, skip or abort', () => {
   for (const backend of ['--merge', '--apply']) {
     const repo = stoppedRebase(backend);
-    assertHalfApplied(repo, 'git rebase --continue', '.githooks/pre-push');
-    assertHalfApplied(repo, 'git rebase --skip', '.githooks/pre-push');
-    assertHalfApplied(repo, 'git rebase --abort', '.githooks/pre-push');
+    assertRebaseResume(repo, 'git rebase --continue', '--continue');
+    assertRebaseResume(repo, 'git rebase --skip', '--skip');
+    assertRebaseResume(repo, 'git rebase --abort', '--abort');
     assertPasses(repo, 'git rebase --quit');
   }
+});
+
+test('gap 3: text planted in a rebase state folder never reaches the guard', () => {
+  // orig-head is HEAD itself, so the tree compare finds no difference, and
+  // onto holds an option that would make git write a file.
+  const repo = fixture();
+  const head = inRepo(repo, 'rev-parse', 'HEAD');
+  const out = mkdtempSync(join(TMP, 'planted-'));
+  mkdirSync(join(repo, '.git/rebase-merge'));
+  writeFileSync(join(repo, '.git/rebase-merge/orig-head'), `${head}\n`);
+  writeFileSync(join(repo, '.git/rebase-merge/onto'), `--output=${join(out, 'probe')}\n`);
+  for (const action of ['--continue', '--skip', '--abort']) {
+    assertRebaseResume(repo, `git rebase ${action}`, action);
+  }
+  // git would name the file probe..<sha>, so any file counts.
+  assert.deepEqual(readdirSync(out), []);
 });
 
 test('gap 3: a rebase that an option forces is checked even when up to date', () => {

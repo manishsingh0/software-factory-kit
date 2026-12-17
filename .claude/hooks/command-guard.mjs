@@ -30,8 +30,10 @@
 //      (update-ref, replace, a push to a repo other than origin).
 //  10. a git switch, checkout or rebase (or an alias for one) that would
 //      change a path the sandbox keeps read-only, such as .githooks/ or
-//      .claude/hooks/, so git would half-apply it; and one that does not
-//      run alone, with literal words, as git's first word.
+//      .claude/hooks/, so git would half-apply it; git rebase --continue,
+//      --skip or --abort in a work tree, whose saved state the guard does
+//      not read; and one that does not run alone, with literal words, as
+//      git's first word.
 // Classes 9 and 10 send some commands to the owner. That route comes last,
 // after every other check has passed, and only for one plain git command.
 // It reads the command text only, never a script the command runs, so a
@@ -1041,34 +1043,20 @@ function checkoutChange(top, head, args, dir) {
   return remote ? firstDifference(top, head, remote) : touched(ops);
 }
 
-// A rebase under way may have been started by the owner, outside the
-// sandbox. --continue and --skip replay the rest of onto..orig-head, and
-// --abort goes back to orig-head, so both are checked against the state
-// git saved. --quit, --edit-todo and --show-current-patch write no tree.
-function rebaseUnderWay(top, head, action) {
-  if (!['--continue', '--skip', '--abort'].includes(action)) return null;
-  for (const name of ['rebase-merge', 'rebase-apply']) {
-    const r = gitAt(top, 'rev-parse', '--git-path', name);
-    if (r.status !== 0) throw new Unsure();
-    const state = resolve(top, r.stdout.trim());
-    let origHead;
-    try {
-      origHead = readFileSync(join(state, 'orig-head'), 'utf8').trim();
-    } catch (error) {
-      if (error.code === 'ENOENT') continue;
-      throw error;
-    }
-    const onto = readFileSync(join(state, 'onto'), 'utf8').trim();
-    return firstDifference(top, need(head), origHead) ?? replayTouches(top, [`${onto}..${origHead}`]);
-  }
-  // No rebase is under way, so git only prints an error.
-  return null;
+// --continue, --skip and --abort write the tree from the state a rebase
+// saved under .git/. A sandboxed command can write that state, and this
+// guard runs outside the sandbox, so it reads none of it: each one goes to
+// the owner. --quit, --edit-todo and --show-current-patch write no tree.
+const REBASE_RESUMES = ['--continue', '--skip', '--abort'];
+
+function rebaseResume(args) {
+  const p = parseOptions(args, REBASE_OPTIONS);
+  return p === null ? null : (REBASE_RESUMES.find((a) => p.options.has(a)) ?? null);
 }
 
 function rebaseChange(top, head, args) {
   const p = need(parseOptions(args, REBASE_OPTIONS));
-  const action = REBASE_ACTIONS.find((a) => p.options.has(a));
-  if (action) return rebaseUnderWay(top, head, action);
+  if (REBASE_ACTIONS.some((a) => p.options.has(a))) return null;
   const ops = [...p.operands, ...(p.paths ?? [])];
   if (ops.length > 2) throw new Unsure();
   const root = p.options.has('--root');
@@ -1147,6 +1135,8 @@ function halfApplyVerdict(words, cwd, alone) {
   const state = repoState(dir);
   if (state === 'outside' || state === 'git-dir') return null;
   if (state === 'error') return 'halfApplyUnsure';
+  const resume = git.sub === 'rebase' ? rebaseResume(git.args) : null;
+  if (resume) return `rebaseResume:${resume}`;
   try {
     const top = gitAt(dir, 'rev-parse', '--show-toplevel');
     if (top.status !== 0) return 'halfApplyUnsure';
@@ -1167,7 +1157,7 @@ function halfApplyVerdict(words, cwd, alone) {
 // shell, where no guard runs. So one is returned only after every segment
 // and nested string has passed every other check: a command that another
 // rule refuses gets that rule's message, never the owner route.
-const OWNER_ROUTED = new Set(['hooksChanged', 'hooksBase', 'halfApply', 'halfApplyUnsure']);
+const OWNER_ROUTED = new Set(['hooksChanged', 'hooksBase', 'halfApply', 'halfApplyUnsure', 'rebaseResume']);
 const verdictKind = (why) => why.split(':')[0];
 
 // The owner runs the exact text in their own shell, with no guard, so it
@@ -1290,6 +1280,9 @@ const MESSAGES = {
     `this command would change \`${path}\`, which the sandbox keeps read-only, so git would half-apply it. Instead: ask the owner to run \`${command}\` in their own shell.`,
   halfApplyUnsure: (command) =>
     'the guard cannot tell whether this command would change a path the sandbox keeps read-only (`.githooks/`, `.claude/settings.json`, `.claude/hooks/`, `.claude/agents/` and others), so git could half-apply it: a git call failed, a name did not resolve, or an option is unknown to the guard.' +
+    `Instead: ask the owner to run \`${command}\` in their own shell.`,
+  rebaseResume: (command, action) =>
+    `git rebase ${action} acts on the state that a rebase saved under .git/. A sandboxed command can write that state, so the guard does not read it, and git could half-apply a path the sandbox keeps read-only. ` +
     `Instead: ask the owner to run \`${command}\` in their own shell.`,
   treeForm:
     'a git switch, checkout or rebase must run as a command of its own, so the guard can check what it would change: git as the first word, literal words, and no other command in the line. ' +
