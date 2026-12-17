@@ -3,8 +3,9 @@
 // hook stops the command before it runs. It refuses these classes of command
 // and lets every other command through:
 //   1. a command that names a .env file other than .env.example, or a file
-//      ending in .env; a recursive grep that does not keep .env files out;
-//      a search told to read files git ignores;
+//      ending in .env, in its text or after quote removal; a recursive
+//      grep that does not keep .env files out; a search told to read files
+//      git ignores;
 //   2. a command that bypasses a git hook, or a git commit or push while the
 //      kit's hooks are off (core.hooksPath is not .githooks);
 //   3. a force push with no branch named, or one to HEAD, @, main, master
@@ -18,14 +19,16 @@
 //      and could run a program the guard cannot see: git --upload-pack,
 //      --receive-pack, --exec or ls-remote -u, or a substitution or a
 //      redirection to a file anywhere in the same command;
-//   7. a git pull other than a fast-forward of main from origin, on main.
+//   7. a git pull other than a fast-forward of main from origin, on main;
+//   8. a gh pr create or edit body file outside the repo's .review/
+//      folder, and any body file on gh pr merge.
 // It reads the command text only, never a script the command runs, so a
 // committed script may still load .env or set core.hooksPath.
 // Node built-ins only. Exit 2 blocks the call and hands stderr to Claude Code.
 
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const NAME = '.claude/hooks/command-guard.mjs';
@@ -541,6 +544,67 @@ function substitutesOrRedirects(text) {
   return false;
 }
 
+// Class 8. gh pr create and gh pr edit post a file's text to GitHub, from
+// outside the sandbox, so a body file could carry a key or a secret off the
+// machine. The file must be a regular file under the repo's own .review/
+// folder, where the builder writes the pull request body. --template reads
+// a file into the body too. gh pr merge posts no file at all.
+// gh takes a short option's value from the rest of the word (-Fx, -F=x) or
+// from the next word, and a cluster such as -dF holds flags first.
+const BODY_LONG = { create: ['--body-file', '--template'], edit: ['--body-file'], merge: ['--body-file'] };
+const BODY_SHORT = { create: 'FT', edit: 'F', merge: 'F' };
+const FLAG_SHORT = { create: 'dfw', edit: '', merge: 'dmrs' };
+
+function bodyFiles(ex) {
+  const files = [];
+  const { args, sub } = ex;
+  for (let j = 0; j < args.length; j += 1) {
+    const w = args[j];
+    if (w === '--') break;
+    const long = BODY_LONG[sub].find((n) => w === n || w.startsWith(`${n}=`));
+    if (long) {
+      files.push(w === long ? args[(j += 1)] ?? '' : w.slice(long.length + 1));
+    } else if (/^-[A-Za-z]/.test(w)) {
+      for (let k = 1; k < w.length; k += 1) {
+        if (BODY_SHORT[sub].includes(w[k])) {
+          const rest = w.slice(k + 1).replace(/^=/, '');
+          files.push(rest !== '' ? rest : args[(j += 1)] ?? '');
+          break;
+        }
+        if (!FLAG_SHORT[sub].includes(w[k])) break;
+      }
+    }
+  }
+  return files;
+}
+
+// True when file, read from dir, is a regular file whose real path lies
+// under the real .review/ folder of dir's work tree, and .review/ is no
+// symlink. Any error fails closed.
+function underReview(file, dir) {
+  if (file === '' || file === '-' || dynamic(file)) return false;
+  const top = gitAt(dir, 'rev-parse', '--show-toplevel');
+  if (top.status !== 0) return false;
+  try {
+    const review = join(realpathSync(top.stdout.trim()), '.review');
+    if (!lstatSync(review).isDirectory()) return false;
+    const path = resolve(dir, file);
+    if (!lstatSync(path).isFile()) return false;
+    return realpathSync(path).startsWith(review + sep);
+  } catch {
+    return false;
+  }
+}
+
+function bodyFileVerdict(ex, dir) {
+  if (ex.tool !== 'gh' || !BODY_LONG[ex.sub]) return null;
+  const files = bodyFiles(ex);
+  if (files.length === 0) return null;
+  if (ex.sub === 'merge') return 'mergeBody';
+  if (dir === null) return 'bodyFile';
+  return files.every((f) => underReview(f, dir)) ? null : 'bodyFile';
+}
+
 // Checks a command and each quoted command string inside it.
 function gitVerdict(text, agentType, cwd, depth = 0) {
   let dir = cwd;
@@ -548,10 +612,15 @@ function gitVerdict(text, agentType, cwd, depth = 0) {
   if (parts.some(excluded) && substitutesOrRedirects(text)) return 'shellForm';
   for (const words of parts) {
     dir = afterCd(words, dir);
+    // The shell removes quotes and backslashes before a program sees a
+    // name, so .e'n'v is .env. Check the words as the program gets them.
+    if (namesEnvFile(words.join(' '))) return 'env';
     const ex = excluded(words);
     if (ex && runsProgram(ex, words)) return 'runsProgram';
     const pull = ex && pullVerdict(ex, words, dir);
     if (pull) return pull;
+    const body = ex && bodyFileVerdict(ex, dir);
+    if (body) return body;
     if (bypassesHooks(words)) return 'hook';
     const hooks = hooksVerdict(words, dir);
     if (hooks) return hooks;
@@ -621,6 +690,11 @@ const MESSAGES = {
   runsProgram:
     'this command runs outside the sandbox, and --upload-pack, --receive-pack, --exec (or a prefix of one), git ls-remote -u, git -c, --config-env, --exec-path or a variable set before the command can make git or gh run a program it names. ' +
     'Instead: drop the option or the variable. The remote origin needs no program named.',
+  bodyFile:
+    "gh pr create and gh pr edit post a body file to GitHub from outside the sandbox, so the file must be a regular file under this repository's .review/ folder: no symlink, no -, no path outside it. " +
+    'Instead: write the body to .review/pr-body.md and pass --body-file .review/pr-body.md.',
+  mergeBody:
+    'gh pr merge posts no file (--body-file or -F). Instead: merge with gh pr merge <number> --merge, with no body file.',
   pull:
     'git pull runs outside the sandbox, so only a fast-forward of main from origin passes: git pull --ff-only, or git pull --ff-only origin main, with main checked out. ' +
     'Instead: run git switch main, then git pull --ff-only. To bring main into your branch, run git fetch origin, then git rebase origin/main.',
