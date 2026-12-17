@@ -182,9 +182,8 @@ const refused = [
   ['gap 1: substitution in another segment of an excluded command', 'echo "$(id)" && git push origin feat'],
   ['gap 1: substitution inside sh -c', `sh -c 'git push origin $(git branch --show-current)'`],
   ['gap 1: redirection inside bash -c', `bash -c "gh pr view 3 > /tmp/x"`],
-  // Fix for review finding R1-B1 and R1-M5: the shell rewrites unquoted
-  // braces, globs and a leading ~ after the guard reads the words, and zsh
-  // runs code in =(...) and glob qualifiers.
+  // The shell rewrites unquoted braces, globs and a leading ~ after the
+  // guard reads the words, and zsh runs code in =(...) and glob qualifiers.
   ['gap 1: a brace expansion that adds a delete of main', 'git push origin {feat,:main}'],
   ['gap 1: a brace expansion that adds --force', 'git push origin {--force,main}'],
   ['gap 1: a glob that the shell fills in to main', 'git push origin --force ma[i]n'],
@@ -221,44 +220,45 @@ const refused = [
   ['gap 3: fetch of two names', 'git fetch origin main feat'],
   ['gap 3: fetch --all', 'git fetch --all'],
   ['gap 3: fetch of a name with a plus', 'git fetch origin +main'],
-  // Fix for review finding R1-cr2: git push runs outside the sandbox, and a
-  // push to another repo runs that repo's receive hooks.
+  // git push runs outside the sandbox, and a push to another repo runs
+  // that repo's receive hooks.
   ['gap 3: push to the local repo onto origin/main', 'git push . HEAD:refs/remotes/origin/main'],
   ['gap 3: push to a local bare repo', 'git push /tmp/x.git HEAD'],
   ['gap 3: push with --repo naming a path', 'git push --repo=/tmp/x.git feat'],
   ['gap 3: push with --repo and a path as the next word', 'git push --repo /tmp/x.git feat'],
   ['gap 3: push to a ref outside refs/heads', 'git push origin HEAD:refs/remotes/origin/main'],
-  // Fix for review findings R1-cr1 and R1-B2, in part: commands that move
-  // the reference point of the hooks check.
+  // Commands that move the reference point of the hooks check.
   ['gap 3: update-ref of origin/main', 'git update-ref refs/remotes/origin/main HEAD'],
   ['gap 3: update-ref -d of origin/main', 'git update-ref -d refs/remotes/origin/main'],
   ['gap 3: symbolic-ref that writes origin/main', 'git symbolic-ref refs/remotes/origin/main refs/heads/evil'],
   ['gap 3: branch -r -d', 'git branch -r -d origin/main'],
   ['gap 3: branch --remotes --force', 'git branch --remotes --force origin/main HEAD'],
-  // Fix for review finding R2-M3: git accepts clusters and unique prefixes.
+  // git accepts clusters and unique prefixes.
   ['gap 3: branch -rd cluster', 'git branch -rd origin/main'],
   ['gap 3: branch -dr cluster', 'git branch -dr origin/main'],
   ['gap 3: branch --rem -d', 'git branch --rem -d origin/main'],
   ['gap 3: branch -r --del', 'git branch -r --del origin/main'],
   ['gap 3: symbolic-ref --d', 'git symbolic-ref --d refs/remotes/origin/main'],
   ['gap 3: symbolic-ref -qd cluster', 'git symbolic-ref -qd refs/remotes/origin/main'],
-  // Fix for review finding R2-M1: a positional repository wins over --repo.
+  // A positional repository wins over --repo.
   ['gap 3: push --repo origin with a positional repository', 'git push --repo=origin /tmp/x.git feat'],
   ['gap 3: push --repo origin, where the next word is the repository', 'git push --repo origin feature-x'],
   ['gap 3: push --repo=origin, where the next word is the repository', 'git push --repo=origin feature-x'],
-  // Fix for review finding R2-B1: bash splits an unquoted $name into words
-  // after the guard reads them.
+  // bash splits an unquoted $name into words after the guard reads them.
   ['gap 1: --upload-pack hidden in $IFS', 'git ls-remote origin main$IFS--upload-pack=x'],
   ['gap 1: a $ variable inside double quotes in an excluded command', 'git push origin "$BRANCH"'],
-  // Fix for review findings R2-m1 and R2-m2.
+  // --bare points git at another repo's config, and zsh's extended glob
+  // treats ^, # and a mid-word ~ as patterns.
   ['gap 1: git --bare on an excluded command', 'git --bare fetch origin'],
   ['gap 1: a zsh ^ glob in an excluded command', 'git push origin ^feat'],
   ['gap 1: a zsh # glob in an excluded command', 'git push origin ma#in'],
   ['gap 1: a mid-word ~ in an excluded command', 'git push origin ma~in'],
+  // git replace, and a write to .git/refs or packed-refs, can move the
+  // refs that the hooks check relies on.
   ['gap 3: replace an object', 'git replace 1111111 2222222'],
   ['gap 3: a write into .git/refs', 'printf x > .git/refs/remotes/origin/main'],
   ['gap 3: a copy onto packed-refs', 'cp /tmp/x .git/packed-refs'],
-  // Fix for review finding R1-m3: these options point git at another repo.
+  // These options point git at another repo.
   ['gap 1: git --git-dir on an excluded command', 'git --git-dir=/tmp/x/.git push origin feat'],
   ['gap 1: git --work-tree on an excluded command', 'git --work-tree /tmp fetch origin'],
   // Gap 2: git pull runs only as a fast-forward of main from origin.
@@ -521,8 +521,8 @@ test('gap 4: a body file outside .review/ is refused', () => {
   }
 });
 
-// Fix for review finding R1-B1: a brace or a ~ hides a body file from the
-// word check until the shell expands it.
+// A brace or a ~ hides a body file from the word check until the shell
+// expands it.
 test('gap 4: a body file hidden by brace or tilde expansion is refused', () => {
   const repo = fixture();
   pushedBranch(repo, 'feat');
@@ -530,7 +530,7 @@ test('gap 4: a body file hidden by brace or tilde expansion is refused', () => {
     'gh pr create --base main --title {x,--body-file=/etc/passwd}',
     `gh pr create --base main --title {x,--body-file=.e}nv`,
     'gh pr create --base main --title x -F ~/notes.md',
-    // Fix for review finding R2-B1: bash splits $IFS into words.
+    // bash splits $IFS into words.
     'gh pr create --base main --title x$IFS--body-file$IFS/etc/passwd',
   ]) {
     assert.equal(runCommand(command, repo).status, 2, command);
@@ -539,7 +539,7 @@ test('gap 4: a body file hidden by brace or tilde expansion is refused', () => {
   assert.equal(r.status, 0, r.stderr);
 });
 
-// Fix for review finding R1-M1: any letter may come before F in a cluster.
+// Any letter may come before F in a cluster.
 test('gap 4: a body file after an unknown letter in a short cluster is refused', () => {
   const repo = fixture();
   pushedBranch(repo, 'feat');
@@ -548,8 +548,8 @@ test('gap 4: a body file after an unknown letter in a short cluster is refused',
   }
 });
 
-// Fix for review finding R1-M2: a hard link is a regular file whose path
-// lies under .review/, but its data is another file's.
+// A hard link is a regular file whose path lies under .review/, but its
+// data is another file's.
 test('gap 4: a hard link under .review/ is refused', () => {
   const repo = fixture();
   pushedBranch(repo, 'feat');
@@ -557,8 +557,8 @@ test('gap 4: a hard link under .review/ is refused', () => {
   assert.equal(runCommand('gh pr create --title x --body-file .review/hard.md', repo).status, 2);
 });
 
-// Fix for review finding R1-M3: with --delete-branch, gh checks out the
-// base branch and pulls, outside the sandbox, so the hooks in .githooks/ run.
+// With --delete-branch, gh checks out the base branch and pulls, outside
+// the sandbox, so the hooks in .githooks/ run.
 test('gap 3: gh pr merge --delete-branch is refused', () => {
   for (const command of ['gh pr merge 12 --merge -d', 'gh pr merge 12 --merge --delete-branch', 'gh pr merge 12 --delete-branch=true', 'gh pr merge 12 -md', 'gh pr merge 12 --merge -d=true', 'gh pr merge 12 -md=1']) {
     const r = runAs('lead', command);
@@ -783,12 +783,12 @@ test('gap 3: no merge base with origin/main refuses the command', () => {
   assert.match(r.stderr, /no merge base.*Instead: ask the owner to run `git push origin lone` in their own shell/s);
 });
 
-// Fix for review finding R1-M4, in part: a bare repo's config and hooks/
-// are writable from the sandbox, so an excluded git command there is refused.
+// A bare repo's config and hooks/ are writable from the sandbox, so an
+// excluded git command there is refused.
 test('gap 3: an excluded git command in a bare repo or inside .git/ is refused', () => {
   const bare = join(TMP, `bare-${(fixtures += 1)}.git`);
   inRepo(TMP, 'init', '-q', '--bare', bare);
-  // Fix for review finding R2-m5: assert the reason, not only the refusal.
+  // Assert the reason, not only the refusal.
   for (const command of ['git fetch origin', 'git push origin feat', 'git ls-remote origin main']) {
     const r = runCommand(command, bare);
     assert.equal(r.status, 2, command);
@@ -797,7 +797,7 @@ test('gap 3: an excluded git command in a bare repo or inside .git/ is refused',
   assert.match(runCommand('git fetch origin', join(fixture(), '.git')).stderr, /bare repository or inside a \.git folder/);
 });
 
-// Fix for review finding R1-m2: a git error is not "outside a work tree".
+// A git error is not "outside a work tree".
 test('gap 3: a git error while reading the repo refuses the command', () => {
   const broken = join(TMP, `broken-${(fixtures += 1)}`);
   mkdirSync(broken);

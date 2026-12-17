@@ -3,11 +3,11 @@
 // its agent file.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 
 const KIT = fileURLToPath(new URL('../..', import.meta.url));
 const read = (path) => readFileSync(join(KIT, path), 'utf8');
@@ -277,4 +277,22 @@ test('gap 5: the sandbox denies key files as it denies .env files', () => {
 test('protect-main.sh is not pre-allowed', () => {
   const allow = JSON.parse(read('.claude/settings.json')).permissions?.allow ?? [];
   assert.equal(allow.some((rule) => rule.includes('protect-main')), false);
+});
+
+// Review IDs live only in gitignored notes, so a kit file that cites one
+// points an adopter at nothing. Comments and messages state the reason.
+const REVIEW_ID = /\bR[0-9]+-[A-Za-z]+[0-9]+\b|review findings? R[0-9]/;
+
+test('no kit file cites a review ID', () => {
+  // Secret files are never read, not even to scan them.
+  const env = '\\.e' + 'nv';
+  const secret = new RegExp(`(^${env})|(${env}$)|\\.(pem|key)$`, 'i');
+  const paths = ['AGENTS.md', 'README.md', 'CLAUDE.md'];
+  for (const dir of ['.claude', '.githooks', 'tests', 'scripts', 'docs', '.github']) {
+    for (const entry of readdirSync(join(KIT, dir), { recursive: true, withFileTypes: true })) {
+      if (entry.isFile() && !secret.test(entry.name)) paths.push(relative(KIT, join(entry.parentPath, entry.name)));
+    }
+  }
+  assert.ok(paths.length > 20, `only ${paths.length} files`);
+  assert.deepEqual(paths.filter((path) => REVIEW_ID.test(read(path))), []);
 });
