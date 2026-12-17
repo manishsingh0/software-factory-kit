@@ -83,6 +83,15 @@ test('.gitignore keeps the secret files out of git', () => {
   assert.equal(lines.some((l) => /^\* \[0-9\]/.test(l)), false, 'no numbered-copy pattern');
 });
 
+// Claude Code loads CLAUDE.local.md beside CLAUDE.md: the owner's private
+// notes, which git must never stage.
+test('.gitignore keeps CLAUDE.local.md out of git, with the Claude Code local files', () => {
+  const blocks = read('.gitignore').split(/\n\s*\n/).map((b) => b.split('\n'));
+  const block = blocks.find((lines) => lines[0] === '# Claude Code local files');
+  assert.ok(block, '.gitignore has the Claude Code local files block');
+  assert.ok(block.includes('CLAUDE.local.md'), 'the block lists CLAUDE.local.md');
+});
+
 test('every git hook exists, is executable, and is checked by setup.sh and listed in the README', () => {
   const setup = read('scripts/setup.sh');
   const readme = read('README.md');
