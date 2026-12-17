@@ -40,7 +40,7 @@ Every docs/ file except docs/project.md, spec drafts and docs/technical-decision
 9. With the builder's branch checked out, start a fresh pressure-tester. Give it the brief path, the evidence text, the changed paths from `git diff --name-status main...<branch>`, and the commits from `git log --name-status main..<branch>`.
 10. Wait for CI with `gh pr checks --watch`.
 11. At most one fix-up. Each pressure-test blocker and major, and a red first CI run, go into one fix-up brief, which the brief-reviewer checks. Commit it on main, then start the builder. A fresh pressure-tester checks the fix-up. A second fix-up is stop 3. CI still red after it is stop 4.
-12. Run `git switch main`: on a branch that changes `.githooks/`, the guard refuses `git ls-remote`. A branch may change `.githooks/`, `.claude/settings.json` or `.claude/hooks/`. Then the guard refuses that switch too, and the owner runs it (rule 7). Merge with `gh pr merge <number> --merge`. Prove main moved: `git ls-remote origin main` equals `gh pr view <number> --json mergeCommit -q .mergeCommit.oid`.
+12. Run `git switch main`: on a branch that changes `.githooks/`, the guard refuses `git ls-remote`. A branch may change a path the sandbox keeps read-only, such as `.githooks/`, `.claude/settings.json` or `.claude/agents/`. Then the guard refuses that switch too, and the owner runs it (rule 7). Merge with `gh pr merge <number> --merge`. Prove main moved: `git ls-remote origin main` equals `gh pr view <number> --json mergeCommit -q .mergeCommit.oid`.
 13. Run `git switch main`, then `git pull --ff-only`. Set the spec's status row to "built". Write one Status line in docs/decisions.md. Commit it and push it to main.
 
 ## The docs route

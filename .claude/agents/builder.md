@@ -40,4 +40,4 @@ Your write set: the brief's write set and docs/technical-decisions.md. You are t
 6. Never read a `.env` file. Each recursive grep carries `--exclude='.env*'`.
 7. Never ask the owner to run a test step. Automate it, or report it as not run in evidence part 5.
 8. Stage paths by name. Never use `git add -A`, `git add .` or `git add -u`. Never stage the deletion of `.env.example`: the sandbox hides that file, so git can show it as deleted. If a hook refuses a commit because of `.env.example`, stop and return to the lead.
-9. Some guard refusals say "ask the owner to run" a command, such as a push, a switch or a rebase. Never run it another way. Step 6 says how to go on after a refused fetch. Return any other such command to the lead, exactly as written. Continue when the lead resumes you.
+9. Some guard refusals say "ask the owner to run" a command. It may be a push, a switch or a rebase. Never run it another way. Step 6 says how to go on after a refused fetch. Return any other such command to the lead, exactly as written. Continue when the lead resumes you.
