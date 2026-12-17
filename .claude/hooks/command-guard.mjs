@@ -30,11 +30,11 @@
 //      (update-ref, replace, a push to a repo other than origin).
 //  10. a git switch, checkout or rebase (or an alias for one) that would
 //      change a path the sandbox keeps read-only, such as .githooks/ or
-//      .claude/hooks/, so git would half-apply it; git rebase --continue,
-//      --skip or --abort in a work tree, whose saved state the guard does
-//      not read; one that does not run alone, with literal words, as
-//      git's first word; and a $( ) or backtick nested in quoted text more
-//      than 3 levels deep, which the guard does not read.
+//      .claude/hooks/, so git would half-apply it; a switch, checkout or
+//      rebase that does not run alone, with literal words, as git's first
+//      word; git rebase --continue, --skip or --abort in a work tree, since
+//      the guard does not read their saved state; and a command string
+//      nested more than 3 levels deep, past what the guard reads.
 // Classes 9 and 10 send some commands to the owner. That route comes last,
 // after every other check has passed, and only for one plain git command.
 // It reads the command text only, never a script the command runs, so a
@@ -1045,9 +1045,9 @@ function checkoutChange(top, head, args, dir) {
 }
 
 // --continue, --skip and --abort write the tree from the state a rebase
-// saved under .git/. A sandboxed command can write that state, and this
-// guard runs outside the sandbox, so it reads none of it: each one goes to
-// the owner. --quit, --edit-todo and --show-current-patch write no tree.
+// saved under .git/. A sandboxed command can write that state. This guard
+// runs outside the sandbox, so it reads none of it. Each one goes to the
+// owner. --quit, --edit-todo and --show-current-patch write no tree.
 const REBASE_RESUMES = ['--continue', '--skip', '--abort'];
 
 function rebaseResume(args) {
@@ -1185,7 +1185,8 @@ const commandWord = (words) => (words.find((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.te
 // that holds one is never text. segments() drops the quote kind, so one
 // inside single quotes counts too: the guard fails closed there.
 const SUBSTITUTES = /\$\(|`/;
-// How deep the guard reads quoted command strings.
+// How deep the guard reads quoted command strings. Past it, a string that
+// may run fails closed.
 const MAX_DEPTH = 3;
 
 function gitVerdict(text, agentType, cwd) {
@@ -1208,6 +1209,9 @@ function scan(text, agentType, cwd, depth, owner, context) {
     return null;
   };
   const parts = segments(text);
+  // A shell in this string, such as sh at the end of a pipe inside a
+  // substitution, runs the quoted text of the other segments.
+  const shell = context.shell || runsShell(parts);
   if (parts.some(excluded) && substitutesOrRedirects(text)) return 'shellForm';
   // An earlier segment could move the refs a later switch is checked
   // against, and an expansion could change its words.
@@ -1250,13 +1254,12 @@ function scan(text, agentType, cwd, depth, owner, context) {
     for (const w of words) {
       const substitutes = SUBSTITUTES.test(w);
       if (!substitutes && !/\s/.test(w)) continue;
-      // Past the depth the guard reads, a substitution fails closed.
+      const text = !substitutes && (context.text || (TEXT_COMMANDS.has(commandWord(words)) && !shell));
       if (depth >= MAX_DEPTH) {
-        if (substitutes) return 'deepSubstitution';
+        if (!text) return 'deepNesting';
         continue;
       }
-      const text = !substitutes && (context.text || (TEXT_COMMANDS.has(commandWord(words)) && !context.shell));
-      const nested = scan(w, agentType, dir, depth + 1, owner, { shell: context.shell, alone, text });
+      const nested = scan(w, agentType, dir, depth + 1, owner, { shell, alone, text });
       if (nested) return nested;
     }
   }
@@ -1292,18 +1295,23 @@ const MESSAGES = {
     'the guard cannot tell whether this command would change a path the sandbox keeps read-only (`.githooks/`, `.claude/settings.json`, `.claude/hooks/`, `.claude/agents/` and others), so git could half-apply it: a git call failed, a name did not resolve, or an option is unknown to the guard.' +
     `Instead: ask the owner to run \`${command}\` in their own shell.`,
   rebaseResume: (command, action) =>
-    `git rebase ${action} acts on the state that a rebase saved under .git/. A sandboxed command can write that state, so the guard does not read it, and git could half-apply a path the sandbox keeps read-only. ` +
-    `Instead: ask the owner to run \`${command}\` in their own shell.`,
+    `git rebase ${action} acts on the state that a rebase saved under .git/. A sandboxed command can write that state, so the guard does not read it. ` +
+    'That state names the commits to replay, exec lines that run as commands, and the commit that --abort returns to. ' +
+    `Instead: ask the owner to run \`${command}\` in their own shell. ` +
+    'The owner runs it only for a rebase they started, after reading the exec lines in .git/rebase-merge/git-rebase-todo.',
   treeForm:
     'a git switch, checkout or rebase must run as a command of its own, so the guard can check what it would change: git as the first word, literal words, and no other command in the line. ' +
     'Outside single quotes it may hold none of $ ` { } * ? [ ] ( ) ~ ^ # < >, and no variable may come before git. It may not use git -c, --config-env, --exec-path, --git-dir, --work-tree or --bare. ' +
-    "Instead: run it that way, with git -C <path> for another folder, and quote a revision, such as 'HEAD~1'.",
+    "Instead: run it that way, with git -C <path> for another folder, and quote a revision, such as 'HEAD~1'. " +
+    'To mention it in a commit message, write the message to a file and use git commit -F <file>.',
   treeAlias:
     'this command is a git alias, or may be one, and its text does not show what git will run: a shell command, a switch, a checkout or a rebase. Config that the guard cannot read (git -c, a variable, another command in the line) may define it. ' +
-    'Instead: run the git command the alias stands for, on its own.',
-  deepSubstitution:
-    'this command nests a $( ) or a backtick in quoted text more than 3 levels deep, past what the guard reads, so it cannot check the command that runs there. ' +
-    'A $( or a backtick inside single quotes counts too. Instead: run the inner command on its own, or write the text to a file and pass the file.',
+    'Instead: run the git command the alias stands for, on its own. ' +
+    'To mention it in a commit message, write the message to a file and use git commit -F <file>.',
+  deepNesting:
+    'this command nests command strings more than 3 levels deep: a $( ), a backtick, or a string a shell runs. ' +
+    'The guard reads 3 levels, so it cannot check the command that runs there. A $( or a backtick inside single quotes counts too. ' +
+    'Instead: run the inner command on its own, or write the text to a file and pass the file.',
   ownerAlone:
     'this command needs the owner, who runs it outside the sandbox with no guard, so it must be one git command on its own, with literal words and no redirection. ' +
     'Instead: run the git command by itself, with git -C <path> for another folder. The guard then names it for the owner.',

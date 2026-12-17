@@ -1170,7 +1170,7 @@ test('gap 3: text that names a switch, outside a shell command, is no switch', (
 
 // The shell runs a $( ) or a backtick even inside double quotes, so a word
 // that holds one is no text, under any command and at any depth.
-const DEEP_SUBSTITUTION = /nests a \$\( \) or a backtick.*more than 3 levels deep.*Instead:/s;
+const DEEP_NESTING = /nests command strings more than 3 levels deep.*Instead:/s;
 
 test('gap 3: a switch in a substitution inside quotes is checked', () => {
   const repo = fixture();
@@ -1183,19 +1183,26 @@ test('gap 3: a switch in a substitution inside quotes is checked', () => {
     'echo "a $(echo \\"b $(git switch hooks)\\")"',
     // The guard drops the quote kind, so single quotes count too.
     `grep -n '$(git switch hooks' f`,
+    // A shell inside the substitution runs the quoted text.
+    `git commit -m "$(echo 'git switch hooks' | sh)"`,
+    `git commit -m "$(printf 'git switch hooks' | bash)"`,
+    "git commit -m \"`echo 'git switch hooks' | sh`\"",
   ]) {
     assertRefusedNotOwner(repo, command, TREE_FORM);
   }
 });
 
-test('gap 3: a substitution past the depth the guard reads is refused', () => {
+test('gap 3: a command string past the depth the guard reads is refused', () => {
   const repo = fixture();
   branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
   // Each level wraps the last in double quotes, as the shell reads them.
   const quoted = (s) => `"${s.replace(/[\\"$`]/g, (c) => `\\${c}`)}"`;
-  let command = 'echo "$(git switch hooks)"';
-  for (let level = 0; level < 3; level += 1) command = `echo ${quoted(command)}`;
-  assertRefusedNotOwner(repo, command, DEEP_SUBSTITUTION);
+  let substitution = 'echo "$(git switch hooks)"';
+  for (let level = 0; level < 3; level += 1) substitution = `echo ${quoted(substitution)}`;
+  assertRefusedNotOwner(repo, substitution, DEEP_NESTING);
+  let shells = `bash -c 'git switch hooks'`;
+  for (let level = 0; level < 3; level += 1) shells = `bash -c ${quoted(shells)}`;
+  assertRefusedNotOwner(repo, shells, DEEP_NESTING);
 });
 
 test('gap 3: quoted text with no substitution stays text', () => {
@@ -1203,6 +1210,20 @@ test('gap 3: quoted text with no substitution stays text', () => {
   branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
   assertPasses(repo, 'git commit -m "git switch hooks"');
   assertPasses(repo, `git commit -m "$(cat <<'EOF'\nAdd the guard fix\nEOF\n)"`);
+});
+
+test('gap 3: a commit message read as a switch or an alias names the -F route', () => {
+  const repo = fixture();
+  branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
+  const route = /To mention it in a commit message, write the message to a file and use git commit -F <file>\./;
+  for (const [line, message] of [
+    ['Explain why git switch hooks can half-apply', TREE_FORM],
+    ['Check the git hooks before each commit', TREE_ALIAS],
+  ]) {
+    const command = `git commit -m "$(cat <<'EOF'\n${line}\nEOF\n)"`;
+    assertRefusedNotOwner(repo, command, message);
+    assert.match(runCommand(command, repo).stderr, route, command);
+  }
 });
 
 test('gap 3: git checkout <branch> -- with no path is a switch', () => {
@@ -1271,8 +1292,10 @@ function assertRebaseResume(repo, command, action) {
   const r = runCommand(command, repo);
   assert.equal(r.status, 2, `${command}: ${r.stderr}`);
   const message =
-    `git rebase ${action} acts on the state that a rebase saved under .git/. A sandboxed command can write that state, so the guard does not read it, and git could half-apply a path the sandbox keeps read-only. ` +
-    `Instead: ask the owner to run \`${command}\` in their own shell.`;
+    `git rebase ${action} acts on the state that a rebase saved under .git/. A sandboxed command can write that state, so the guard does not read it. ` +
+    'That state names the commits to replay, exec lines that run as commands, and the commit that --abort returns to. ' +
+    `Instead: ask the owner to run \`${command}\` in their own shell. ` +
+    'The owner runs it only for a rebase they started, after reading the exec lines in .git/rebase-merge/git-rebase-todo.';
   assert.ok(r.stderr.includes(message), `${command}: ${r.stderr}`);
 }
 
@@ -1284,6 +1307,8 @@ test('gap 3: a rebase under way goes to the owner to continue, skip or abort', (
     assertRebaseResume(repo, 'git rebase --abort', '--abort');
     assertPasses(repo, 'git rebase --quit');
   }
+  // Outside a work tree, git only prints an error.
+  for (const action of ['--continue', '--skip', '--abort']) assertPasses(NEUTRAL, `git rebase ${action}`);
 });
 
 test('gap 3: text planted in a rebase state folder never reaches the guard', () => {
