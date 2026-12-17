@@ -1162,12 +1162,14 @@ function indexEntries(top) {
   return out;
 }
 
-// The todo commands that apply a commit, and those that apply none. Any
-// other line (exec, label, reset, merge, update-ref) makes the guard
-// unsure.
+// The todo commands that apply a commit, and those that write no tree.
+// git writes update-ref lines for --update-refs and label lines for
+// --rebase-merges; the guard reads only their command word. Any other line
+// makes the guard unsure: reset and merge write the tree from a label, and
+// exec runs a command the guard does not read, as at a rebase start.
 const TODO_PICKS = new Set(['pick', 'p', 'reword', 'r', 'edit', 'e', 'squash', 's', 'fixup', 'f']);
 const TODO_DROPS = new Set(['drop', 'd']);
-const TODO_NONE = new Set(['break', 'b', 'noop']);
+const TODO_NONE = new Set(['break', 'b', 'noop', 'label', 'l', 'update-ref', 'u']);
 
 // The first read-only path a commit left in the todo list changes.
 function todoTouches(top, text) {
@@ -1501,7 +1503,7 @@ const MESSAGES = {
     RESUME_WAY_OUT,
   resumeUnsure: (command) =>
     `the guard cannot tell whether \`${command}\` would change a path the sandbox keeps read-only (\`.githooks/\`, \`.claude/settings.json\`, \`.claude/hooks/\`, \`.claude/agents/\` and others): ` +
-    'a git call failed, an option is unknown to the guard, or the saved rebase state is not as git writes it. A resume runs only in the sandbox, never in the owner\'s shell. ' +
+    'a git call failed, an option is unknown to the guard, or the saved rebase state holds a value or a todo command (exec, reset, merge) the guard does not read. A resume runs only in the sandbox, never in the owner\'s shell. ' +
     RESUME_WAY_OUT,
   treeForm:
     'a git switch, checkout or rebase must run as a command of its own, so the guard can check what it would change: git as the first word, literal words, and no other command in the line. ' +

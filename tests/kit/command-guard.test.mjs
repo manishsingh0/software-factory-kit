@@ -1424,6 +1424,39 @@ test('a resume after a stop in a commit that changed a read-only path continues,
   assertResumeReadOnly(repo, 'git rebase --skip', '.githooks/pre-push');
 });
 
+// git writes update-ref lines (--update-refs, rebase.updateRefs) and label
+// lines (--rebase-merges) itself. They write no tree. reset and merge move
+// HEAD and write the tree, so the guard stays unsure of them.
+test('a resume whose todo list holds update-ref or label lines continues; reset and merge lines are refused', () => {
+  const repo = fixture();
+  inRepo(repo, 'switch', '-q', '-c', 'feat');
+  writeFileSync(join(repo, 'clash.txt'), 'feat\n');
+  inRepo(repo, 'add', 'clash.txt');
+  inRepo(repo, 'commit', '-q', '-m', 'Add clash on feat');
+  inRepo(repo, 'branch', 'side');
+  writeFileSync(join(repo, 'other.txt'), 'other\n');
+  inRepo(repo, 'add', 'other.txt');
+  inRepo(repo, 'commit', '-q', '-m', 'Add other on feat');
+  inRepo(repo, 'switch', '-q', 'main');
+  writeFileSync(join(repo, 'clash.txt'), 'main\n');
+  inRepo(repo, 'add', 'clash.txt');
+  inRepo(repo, 'commit', '-q', '-m', 'Add clash on main');
+  inRepo(repo, 'switch', '-q', 'feat');
+  assert.notEqual(spawnSync('git', ['rebase', '--update-refs', 'main'], { cwd: repo, env: fixtureEnv }).status, 0);
+  const todo = join(repo, '.git/rebase-merge/git-rebase-todo');
+  const text = readFileSync(todo, 'utf8');
+  assert.match(text, /^update-ref refs\/heads\/side$/m);
+  writeFileSync(join(repo, 'clash.txt'), 'both\n');
+  inRepo(repo, 'add', 'clash.txt');
+  assertPasses(repo, 'git rebase --continue');
+  writeFileSync(todo, `label onto\n${text}`);
+  assertPasses(repo, 'git rebase --continue');
+  for (const line of ['reset onto', 'merge -C 0123456789012345678901234567890123456789 side', 'exec true']) {
+    writeFileSync(todo, `${line}\n${text}`);
+    assertResumeUnsure(repo, 'git rebase --continue');
+  }
+});
+
 test('a resume after an edit to the todo list that picks a read-only change is refused', () => {
   const repo = stoppedRebase('--merge', { hook: 'none' });
   // A commit outside the branch that changes the hook, picked by an edit
