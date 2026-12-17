@@ -1452,6 +1452,56 @@ test('a resume whose saved state is not as git writes it is refused, not sent to
   }
 });
 
+// A rebase applies its autostash when it ends. A sandboxed one leaves out a
+// change to a read-only path, keeps the stash and still exits 0, so an
+// agent would read the half-applied folder as success.
+function assertResumeStash(repo, command, path) {
+  const r = runCommand(command, repo);
+  assert.equal(r.status, 2, `${command}: ${r.stderr}`);
+  assert.ok(r.stderr.includes(`\`${command}\` would apply an autostash that changes \`${path}\``), `${command}: ${r.stderr}`);
+  assert.match(r.stderr, /exit 0.*Instead: run `git rebase --quit`\. It ends the rebase, keeps any autostash in the stash list/s, command);
+  assert.doesNotMatch(r.stderr, OWNER_ROUTE, command);
+}
+
+test('a resume that would apply an autostash changing a read-only path is refused', () => {
+  for (const backend of ['--merge', '--apply']) {
+    const autostash = { '.githooks/pre-push': '#!/bin/sh\necho edited\n', 'clash.txt': 'base edit\n' };
+    for (const action of ['--continue', '--skip', '--abort']) {
+      const repo = stoppedRebase(backend, { hook: 'none', autostash });
+      const dir = backend === '--merge' ? 'rebase-merge' : 'rebase-apply';
+      assert.ok(readdirSync(join(repo, '.git', dir)).includes('autostash'), backend);
+      assertResumeStash(repo, `git rebase ${action}`, '.githooks/pre-push');
+    }
+  }
+});
+
+test('a resume that would apply an autostash with an untracked read-only file is refused', () => {
+  const repo = stoppedRebase('--merge', { hook: 'none' });
+  const head = inRepo(repo, 'rev-parse', 'HEAD');
+  const tree = inRepo(repo, 'rev-parse', 'HEAD^{tree}');
+  // A stash as git stash push -u makes it: HEAD, the index, then a commit
+  // that holds only the untracked files.
+  const index = { ...fixtureEnv, GIT_INDEX_FILE: join(TMP, `stash-index-${fixtures}`) };
+  const inIndex = (...args) => spawnSync('git', args, { cwd: repo, env: index, encoding: 'utf8' }).stdout.trim();
+  writeFileSync(join(repo, 'agent.md'), '# New agent\n');
+  const blob = inRepo(repo, 'hash-object', '-w', 'agent.md');
+  inIndex('update-index', '--add', '--cacheinfo', `100644,${blob},.claude/agents/new.md`);
+  const untracked = inRepo(repo, 'commit-tree', inIndex('write-tree'), '-m', 'untracked files on feat');
+  const staged = inRepo(repo, 'commit-tree', tree, '-p', head, '-m', 'index on feat');
+  const stash = inRepo(repo, 'commit-tree', tree, '-p', head, '-p', staged, '-p', untracked, '-m', 'WIP on feat');
+  writeFileSync(join(repo, '.git/rebase-merge/autostash'), `${stash}\n`);
+  assertResumeStash(repo, 'git rebase --continue', '.claude/agents/new.md');
+});
+
+test('a resume with an autostash of ordinary paths only passes', () => {
+  for (const backend of ['--merge', '--apply']) {
+    for (const action of ['--continue', '--skip', '--abort']) {
+      const repo = stoppedRebase(backend, { hook: 'none', autostash: { 'clash.txt': 'base edit\n' } });
+      assertPasses(repo, `git rebase ${action}`);
+    }
+  }
+});
+
 // The cases below change rebase state as a sandboxed command could, then
 // resume. GIT_EDITOR=true keeps --continue from waiting on an editor.
 function resumeRebase(repo, action) {
@@ -1487,6 +1537,7 @@ test('rebase --continue takes the commit message from the saved message file', (
   }
 });
 
+// Why the guard reads the autostash file for each of the three resumes.
 test('a rebase applies the stash named in an autostash file when it continues, skips or aborts', () => {
   for (const backend of ['--merge', '--apply']) {
     for (const action of ['--continue', '--skip', '--abort']) {

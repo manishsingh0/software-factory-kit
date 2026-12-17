@@ -1124,6 +1124,22 @@ function commitTouches(top, id) {
   return firstDifference(top, ids[1] ?? EMPTY_TREE, id);
 }
 
+// A rebase applies its autostash when it ends, on --continue, --skip or
+// --abort. In the sandbox it leaves out a change to a read-only path,
+// keeps the stash and still exits 0. The stash's parents are HEAD at the
+// time, the index, and a commit of the untracked files when it has any.
+function stashTouches(top, stash) {
+  const r = gitAt(top, 'rev-list', '--parents', '-n', '1', stash);
+  if (r.status !== 0) throw new Unsure();
+  const [id, base, index, untracked, ...rest] = r.stdout.trim().split(' ');
+  if (id !== stash || !index || rest.length > 0) throw new Unsure();
+  return (
+    firstDifference(top, base, stash) ??
+    firstDifference(top, base, index) ??
+    (untracked ? firstDifference(top, EMPTY_TREE, untracked) : null)
+  );
+}
+
 // The read-only entries of the index; a conflict counts as "unmerged".
 function indexEntries(top) {
   const r = gitAt(top, 'ls-files', '--stage', '-z', '--', ...READ_ONLY.map((p) => `:(icase)${p}`));
@@ -1176,10 +1192,11 @@ function droppedPath(top, onto, origHead, last) {
   return null;
 }
 
-// The read-only path that git rebase --continue, --skip or --abort would
-// write, or end the rebase without. git takes a resume only as the one
-// word after git rebase.
-function resumeChange(top, head, args) {
+// The verdict for git rebase --continue, --skip or --abort: the read-only
+// path it would write or end the rebase without, the one its autostash
+// would leave out, or null. git takes a resume only as the one word after
+// git rebase.
+function resumeVerdict(top, head, args) {
   const p = need(parseOptions(args, REBASE_OPTIONS));
   const action = REBASE_RESUMES.find((a) => p.options.has(a));
   if (args.length !== 1 || !action) throw new Unsure();
@@ -1189,6 +1206,14 @@ function resumeChange(top, head, args) {
   const tip = need(head === EMPTY_TREE ? null : head);
   const origHead = stateId(top, folder, 'orig-head');
   const onto = stateId(top, folder, 'onto');
+  const stash = stateId(top, folder, 'autostash', true);
+  const stashed = stash === null ? null : stashTouches(top, stash);
+  if (stashed) return `resumeStash:${stashed}`;
+  const change = resumeChange(top, tip, action, folder, origHead, onto);
+  return change ? `resumeReadOnly:${change}` : null;
+}
+
+function resumeChange(top, tip, action, folder, origHead, onto) {
   // --abort puts back the branch tip, in the index and the tree.
   if (action === '--abort') return firstDifference(top, tip, origHead) ?? firstDiff(indexEntries(top), readOnlyEntries(top, origHead));
   // --skip first puts the index and the tree back to HEAD.
@@ -1292,10 +1317,7 @@ function halfApplyVerdict(words, cwd, alone) {
     const root = top.stdout.trim();
     // An unborn HEAD has an empty tree.
     const head = commitOf(root, 'HEAD') ?? (gitAt(root, 'symbolic-ref', '--quiet', 'HEAD').status === 0 ? EMPTY_TREE : null);
-    if (resume) {
-      const path = resumeChange(root, head, git.args);
-      return path ? `resumeReadOnly:${path}` : null;
-    }
+    if (resume) return resumeVerdict(root, head, git.args);
     const change =
       git.sub === 'switch' ? switchChange(root, need(head), git.args)
         : git.sub === 'checkout' ? checkoutChange(root, need(head), git.args, dir)
@@ -1460,6 +1482,10 @@ const MESSAGES = {
   resumeReadOnly: (command, path) =>
     `\`${command}\` would change \`${path}\`, or end the rebase without the branch's change to it. ` +
     'The sandbox keeps that path read-only, so git would stop half-way, or exit 0 with the change left out. A resume runs only in the sandbox, never in the owner\'s shell. ' +
+    RESUME_WAY_OUT,
+  resumeStash: (command, path) =>
+    `\`${command}\` would apply an autostash that changes \`${path}\`, which the sandbox keeps read-only. ` +
+    'git would leave that change out, keep the stash, and still exit 0, so the folder would look done while it is half-applied. A resume runs only in the sandbox, never in the owner\'s shell. ' +
     RESUME_WAY_OUT,
   resumeUnsure: (command) =>
     `the guard cannot tell whether \`${command}\` would change a path the sandbox keeps read-only (\`.githooks/\`, \`.claude/settings.json\`, \`.claude/hooks/\`, \`.claude/agents/\` and others): ` +
