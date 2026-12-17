@@ -32,8 +32,9 @@
 //      change a path the sandbox keeps read-only, such as .githooks/ or
 //      .claude/hooks/, so git would half-apply it; git rebase --continue,
 //      --skip or --abort in a work tree, whose saved state the guard does
-//      not read; and one that does not run alone, with literal words, as
-//      git's first word.
+//      not read; one that does not run alone, with literal words, as
+//      git's first word; and a $( ) or backtick nested in quoted text more
+//      than 3 levels deep, which the guard does not read.
 // Classes 9 and 10 send some commands to the owner. That route comes last,
 // after every other check has passed, and only for one plain git command.
 // It reads the command text only, never a script the command runs, so a
@@ -1180,6 +1181,12 @@ const runsShell = (parts) => parts.some((words) => words.some((w) => SHELLS.has(
 // Any other program (python3 -c, node -e) may run its string.
 const TEXT_COMMANDS = new Set(['git', 'gh', 'grep', 'egrep', 'fgrep', 'rg', 'echo', 'printf']);
 const commandWord = (words) => (words.find((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) ?? '').split('/').pop();
+// The shell runs a $( ) or a backtick even inside double quotes, so a word
+// that holds one is never text. segments() drops the quote kind, so one
+// inside single quotes counts too: the guard fails closed there.
+const SUBSTITUTES = /\$\(|`/;
+// How deep the guard reads quoted command strings.
+const MAX_DEPTH = 3;
 
 function gitVerdict(text, agentType, cwd) {
   const owner = { verdict: null };
@@ -1240,14 +1247,17 @@ function scan(text, agentType, cwd, depth, owner, context) {
     if (half) return half;
     if (grepReadsEnv(words)) return 'grep';
     if (searchReadsIgnored(words)) return 'ignored';
-    if (depth < 3) {
-      for (const w of words) {
-        if (/\s/.test(w)) {
-          const text = context.text || (TEXT_COMMANDS.has(commandWord(words)) && !context.shell);
-          const nested = scan(w, agentType, dir, depth + 1, owner, { shell: context.shell, alone, text });
-          if (nested) return nested;
-        }
+    for (const w of words) {
+      const substitutes = SUBSTITUTES.test(w);
+      if (!substitutes && !/\s/.test(w)) continue;
+      // Past the depth the guard reads, a substitution fails closed.
+      if (depth >= MAX_DEPTH) {
+        if (substitutes) return 'deepSubstitution';
+        continue;
       }
+      const text = !substitutes && (context.text || (TEXT_COMMANDS.has(commandWord(words)) && !context.shell));
+      const nested = scan(w, agentType, dir, depth + 1, owner, { shell: context.shell, alone, text });
+      if (nested) return nested;
     }
   }
   return null;
@@ -1291,6 +1301,9 @@ const MESSAGES = {
   treeAlias:
     'this command is a git alias, or may be one, and its text does not show what git will run: a shell command, a switch, a checkout or a rebase. Config that the guard cannot read (git -c, a variable, another command in the line) may define it. ' +
     'Instead: run the git command the alias stands for, on its own.',
+  deepSubstitution:
+    'this command nests a $( ) or a backtick in quoted text more than 3 levels deep, past what the guard reads, so it cannot check the command that runs there. ' +
+    'A $( or a backtick inside single quotes counts too. Instead: run the inner command on its own, or write the text to a file and pass the file.',
   ownerAlone:
     'this command needs the owner, who runs it outside the sandbox with no guard, so it must be one git command on its own, with literal words and no redirection. ' +
     'Instead: run the git command by itself, with git -C <path> for another folder. The guard then names it for the owner.',

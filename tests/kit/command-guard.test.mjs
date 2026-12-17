@@ -1168,6 +1168,43 @@ test('gap 3: text that names a switch, outside a shell command, is no switch', (
   assertPasses(repo, `grep -rn --exclude='.e''nv*' "git switch hooks" .`);
 });
 
+// The shell runs a $( ) or a backtick even inside double quotes, so a word
+// that holds one is no text, under any command and at any depth.
+const DEEP_SUBSTITUTION = /nests a \$\( \) or a backtick.*more than 3 levels deep.*Instead:/s;
+
+test('gap 3: a switch in a substitution inside quotes is checked', () => {
+  const repo = fixture();
+  branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
+  for (const command of [
+    'git commit -m "$(git switch hooks)"',
+    'git commit -m "`git switch hooks`"',
+    ...['gh', 'grep', 'egrep', 'fgrep', 'rg', 'echo', 'printf'].map((cmd) => `${cmd} "$(git switch hooks)"`),
+    // A substitution nested in a substitution, inside quotes.
+    'echo "a $(echo \\"b $(git switch hooks)\\")"',
+    // The guard drops the quote kind, so single quotes count too.
+    `grep -n '$(git switch hooks' f`,
+  ]) {
+    assertRefusedNotOwner(repo, command, TREE_FORM);
+  }
+});
+
+test('gap 3: a substitution past the depth the guard reads is refused', () => {
+  const repo = fixture();
+  branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
+  // Each level wraps the last in double quotes, as the shell reads them.
+  const quoted = (s) => `"${s.replace(/[\\"$`]/g, (c) => `\\${c}`)}"`;
+  let command = 'echo "$(git switch hooks)"';
+  for (let level = 0; level < 3; level += 1) command = `echo ${quoted(command)}`;
+  assertRefusedNotOwner(repo, command, DEEP_SUBSTITUTION);
+});
+
+test('gap 3: quoted text with no substitution stays text', () => {
+  const repo = fixture();
+  branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
+  assertPasses(repo, 'git commit -m "git switch hooks"');
+  assertPasses(repo, `git commit -m "$(cat <<'EOF'\nAdd the guard fix\nEOF\n)"`);
+});
+
 test('gap 3: git checkout <branch> -- with no path is a switch', () => {
   const repo = fixture();
   branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
