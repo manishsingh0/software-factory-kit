@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // PreToolUse hook on the Bash tool. A written rule is easy to forget; this
-// hook stops the command before it runs. It refuses five classes of command
+// hook stops the command before it runs. It refuses these classes of command
 // and lets every other command through:
 //   1. a command that names a .env file other than .env.example, or a file
 //      ending in .env; a recursive grep that does not keep .env files out;
@@ -13,7 +13,11 @@
 //   4. git rebase --exec, git diff --no-index, --output on any git command,
 //      git add --force, git switch --force or --discard-changes, gh pr merge
 //      by any agent but the lead, and gh pr edit --base;
-//   5. any command, when the hook input cannot be read.
+//   5. any command, when the hook input cannot be read;
+//   6. a command that runs outside the sandbox (sandbox.excludedCommands)
+//      and could run a program the guard cannot see: git --upload-pack,
+//      --receive-pack, --exec or ls-remote -u, or a substitution or a
+//      redirection to a file anywhere in the same command.
 // It reads the command text only, never a script the command runs, so a
 // committed script may still load .env or set core.hooksPath.
 // Node built-ins only. Exit 2 blocks the call and hands stderr to Claude Code.
@@ -422,11 +426,96 @@ function grepReadsEnv(words) {
   return true;
 }
 
+// Excluded commands. .claude/settings.json lists these in
+// sandbox.excludedCommands and pre-allows them, so they run outside the
+// sandbox with no prompt. This guard is the only check on them.
+const EXCLUDED_GIT = new Set(['fetch', 'pull', 'push', 'ls-remote']);
+const EXCLUDED_GH = new Set(['create', 'edit', 'view', 'checks', 'merge']);
+const isGh = (w) => w === 'gh' || w.endsWith('/gh');
+
+function excluded(words) {
+  const git = gitSub(words);
+  if (git && EXCLUDED_GIT.has(git.sub)) return { tool: 'git', ...git };
+  const g = words.findIndex(isGh);
+  if (g >= 0 && words[g + 1] === 'pr' && EXCLUDED_GH.has(words[g + 2])) return { tool: 'gh', sub: words[g + 2], args: words.slice(g + 3) };
+  return null;
+}
+
+// Class 6. Outside the sandbox, an option that makes git run a program
+// it names runs that program with the owner's full access. Git accepts any
+// unique prefix of a long option, so a prefix of one of these counts too.
+const RUNS_PROGRAM = ['--upload-pack', '--receive-pack', '--exec'];
+
+// A variable set before the command (GIT_SSH_COMMAND=..., PATH=...) and the
+// git options -c, --config-env and --exec-path can name a program too.
+const PROGRAM_GLOBALS = ['-c', '--config-env', '--exec-path'];
+
+function runsProgram(ex, words) {
+  const at = words.findIndex(ex.tool === 'git' ? isGit : isGh);
+  if (words.slice(0, at).some((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w))) return true;
+  if (ex.tool !== 'git') return false;
+  const globals = words.slice(at + 1, words.length - ex.args.length - 1);
+  if (globals.some((w) => PROGRAM_GLOBALS.some((o) => w === o || w.startsWith(`${o}=`)))) return true;
+  for (const w of ex.args) {
+    if (w.startsWith('--') && w.length > 2) {
+      const name = w.split('=')[0];
+      if (RUNS_PROGRAM.some((o) => o.startsWith(name))) return true;
+    } else if (ex.sub === 'ls-remote' && /^-[^-]/.test(w) && w.includes('u')) {
+      // git ls-remote -u is --upload-pack, alone or in a cluster such as -qu.
+      return true;
+    }
+  }
+  return false;
+}
+
+// Class 6, by another route. A command substitution, a process
+// substitution or a redirection to a file in the same command as an
+// excluded command could run a program or write a file outside the
+// sandbox. Only fd copies (2>&1) and /dev/null pass. Single quotes make
+// everything literal; double quotes still expand $( and backticks.
+const REDIRECT = /^(<<<|<<-?|<>|<&|>>|>&|>\||<|>)[ \t]*([^\s;&|()<>'"]*)/;
+
+function substitutesOrRedirects(text) {
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (quote === "'") {
+      if (c === "'") quote = null;
+      continue;
+    }
+    if (c === '\\') {
+      i += 1;
+      continue;
+    }
+    // $'...' is ANSI-C quoting, whose escapes could hide a quote from this scan.
+    if (c === '`' || (c === '$' && (text[i + 1] === '(' || (!quote && text[i + 1] === "'")))) return true;
+    if (quote === '"') {
+      if (c === '"') quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+    } else if (c === '<' || c === '>') {
+      const m = REDIRECT.exec(text.slice(i));
+      const [, op, target] = m;
+      const fdCopy = (op === '>&' || op === '<&') && /^(\d+|-)$/.test(target);
+      const devNull = !op.startsWith('<<') && target === '/dev/null';
+      if (!fdCopy && !devNull) return true;
+      i += m[0].length - 1;
+    }
+  }
+  return false;
+}
+
 // Checks a command and each quoted command string inside it.
 function gitVerdict(text, agentType, cwd, depth = 0) {
   let dir = cwd;
-  for (const words of segments(text)) {
+  const parts = segments(text);
+  if (parts.some(excluded) && substitutesOrRedirects(text)) return 'shellForm';
+  for (const words of parts) {
     dir = afterCd(words, dir);
+    const ex = excluded(words);
+    if (ex && runsProgram(ex, words)) return 'runsProgram';
     if (bypassesHooks(words)) return 'hook';
     const hooks = hooksVerdict(words, dir);
     if (hooks) return hooks;
@@ -493,6 +582,12 @@ const MESSAGES = {
     'Instead: drop that flag. rg and git grep skip ignored files by default.',
   delete:
     'this push deletes main or master. Main and master are never deleted from the remote. Instead: delete only your own branch, for example git push origin --delete <your-branch>.',
+  runsProgram:
+    'this command runs outside the sandbox, and --upload-pack, --receive-pack, --exec (or a prefix of one), git ls-remote -u, git -c, --config-env, --exec-path or a variable set before the command can make git or gh run a program it names. ' +
+    'Instead: drop the option or the variable. The remote origin needs no program named.',
+  shellForm:
+    'this command holds a command that runs outside the sandbox (git fetch, pull, push or ls-remote, or gh pr), so it may not use $(...), backticks, $\'...\', <(...), >(...), a here-document or a redirection to a file. ' +
+    'Instead: run each part as its own command and write each value literally. 2>&1, >/dev/null and 2>/dev/null are fine.',
   grep:
     'this recursive grep can read .env files and print their lines. ' +
     "Instead: add --exclude='.env*', which also covers .env.* and .envrc, or use rg or git grep, which skip files git ignores.",

@@ -122,6 +122,33 @@ const refused = [
   ['grep -r excluding only .env.*', `grep -rn KEY --exclude='${ENV}.*' .`],
   ['grep -r whose two excludes miss .envrc', `grep -rn KEY --exclude='${ENV}' --exclude='${ENV}.*' .`],
   ['grep -r inside a pipe', 'git log -1 && grep -rl secret . | head'],
+  // Gap 1: an excluded command (run outside the sandbox) runs no other program.
+  ['gap 1: fetch --upload-pack', `git fetch --upload-pack='touch /tmp/x;' .`],
+  ['gap 1: fetch with an abbreviated --upload-pack', `git fetch --upload-pa='touch /tmp/x;' .`],
+  ['gap 1: fetch --upl with the value as the next word', `git fetch origin --upl 'touch /tmp/x;'`],
+  ['gap 1: pull --upload-pack', `git pull --upload-pack='touch /tmp/x;' . main`],
+  ['gap 1: ls-remote -u', 'git ls-remote origin -u x'],
+  ['gap 1: ls-remote -u in a cluster of short options', 'git ls-remote origin -qu x'],
+  ['gap 1: ls-remote --upload-pack', 'git ls-remote origin --upload-pack=x'],
+  ['gap 1: push --exec', 'git push origin --exec="x" main'],
+  ['gap 1: push --receive-pack', 'git push origin --receive-pack="x" feat'],
+  ['gap 1: push --receive-pack with the value as the next word', 'git push origin --receive-pack x feat'],
+  ['gap 1: push with an abbreviated --receive-pack', 'git push origin --rec=x feat'],
+  ['gap 1: command substitution in gh pr create', 'gh pr create --title x --body "$(cat /etc/hosts)"'],
+  ['gap 1: backticks in git push', 'git push origin `git branch --show-current`'],
+  ['gap 1: output redirection of gh pr view to a file', 'gh pr view 3 --json body -q .body > /tmp/x'],
+  ['gap 1: appending redirection of an excluded command', 'git ls-remote origin main >> /tmp/x'],
+  ['gap 1: input redirection into an excluded command', 'gh pr view 3 < /tmp/x'],
+  ['gap 1: process substitution in an excluded command', 'gh pr view 3 --json body -q .body >(cat)'],
+  ['gap 1: input process substitution in an excluded command', 'git push origin feat <(true)'],
+  ['gap 1: substitution in another segment of an excluded command', 'echo "$(id)" && git push origin feat'],
+  ['gap 1: substitution inside sh -c', `sh -c 'git push origin $(git branch --show-current)'`],
+  ['gap 1: redirection inside bash -c', `bash -c "gh pr view 3 > /tmp/x"`],
+  ['gap 1: git -c sets a program for an excluded command', `git -c core.sshCommand='touch /tmp/x' push origin feat`],
+  ['gap 1: git --exec-path on an excluded command', 'git --exec-path=/tmp/x fetch origin'],
+  ['gap 1: git --config-env on an excluded command', 'git --config-env=core.sshCommand=X ls-remote origin main'],
+  ['gap 1: a variable set before an excluded git command', `GIT_SSH_COMMAND='touch /tmp/x' git push origin feat`],
+  ['gap 1: a variable set through env before an excluded gh command', 'env GH_PAGER=x gh pr view 3'],
 ];
 
 const passed = [
@@ -181,6 +208,15 @@ const passed = [
   // Other commands.
   ['ls', 'ls -la'],
   ['the kit tests', 'node --test "tests/kit/*.test.mjs"'],
+  // Gap 1 false positives.
+  ['gap 1: stderr joined to stdout', 'git push origin feature-x 2>&1'],
+  ['gap 1: stdout to /dev/null', 'git ls-remote origin main >/dev/null'],
+  ['gap 1: stderr to /dev/null', 'gh pr view 12 --json url 2>/dev/null'],
+  ['gap 1: a > inside a quoted jq filter', `gh pr view 12 --json title -q '.title | select(length > 3)'`],
+  ['gap 1: $( inside single quotes', `gh pr view 12 --json body -q '.body | "$(x)"'`],
+  ['gap 1: push -u sets the upstream', 'git push -u origin feature-x'],
+  ['gap 1: substitution in a command that runs in the sandbox', 'echo "$(date)" > /tmp/x'],
+  ['gap 1: --repo is not --receive-pack', 'git push --repo origin feature-x'],
 ];
 
 for (const [name, command] of refused) {
@@ -319,4 +355,9 @@ test('the refusal names the safe route for each class', () => {
   assert.match(runCommand('git push origin feature-x:main').stderr, /pull request/);
   assert.match(runCommand('gh pr merge 12 --admin').stderr, /--admin/);
   assert.match(runCommand('rg -uu KEY').stderr, /ignored files/);
+});
+
+test('gap 1: each refusal says why and names the safe route', () => {
+  assert.match(runCommand('git push origin --exec=x feat').stderr, /run a program it names.*Instead: drop the option/s);
+  assert.match(runCommand('gh pr view 3 > /tmp/x').stderr, /runs outside the sandbox.*Instead: run each part as its own command/s);
 });
