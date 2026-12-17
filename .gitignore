@@ -44,6 +44,7 @@ temp/
 # Claude Code local files
 .claude/settings.local.json
 .claude/worktrees/
+CLAUDE.local.md
 
 # In-loop review inputs and the builder's notes; never committed
 .review/

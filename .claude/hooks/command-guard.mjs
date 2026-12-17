@@ -1295,16 +1295,28 @@ const MESSAGES = {
     'the guard cannot tell whether this command would change a path the sandbox keeps read-only (`.githooks/`, `.claude/settings.json`, `.claude/hooks/`, `.claude/agents/` and others), so git could half-apply it: a git call failed, a name did not resolve, or an option is unknown to the guard.' +
     `Instead: ask the owner to run \`${command}\` in their own shell.`,
   // The owner runs it outside the sandbox, on state the guard did not read,
-  // so the message names what the owner checks first.
+  // so the message names what the owner checks first. With --apply, git
+  // builds a patch from the commit on its first line while
+  // .git/rebase-apply/rebasing exists, and from its diff once that file is
+  // gone. --continue commits the index with the saved message. Each action
+  // applies the stash an autostash file names when the rebase ends.
   rebaseResume: (command, action) =>
     `git rebase ${action} acts on the state a rebase saved in .git/rebase-merge/ or .git/rebase-apply/. ` +
     'A sandboxed command can write that state, so the guard does not read it. ' +
     `Instead: ask the owner to run \`${command}\` in their own shell. ` +
     (action === '--abort'
       ? 'First the owner checks that orig-head there is the commit the branch held before the rebase. ' +
-        'They also check that head-name names that branch. git reflog shows both.'
-      : 'First the owner reads every line of the todo file there, pick and exec (x) lines included. ' +
-        'Each line must be a commit or a command they expect.'),
+        'They also check that head-name names that branch. git reflog shows both. '
+      : 'First the owner reads what the rebase will apply. ' +
+        'In .git/rebase-merge/, that is every line of the todo file, pick and exec (x) lines included. ' +
+        'In .git/rebase-apply/, it is each numbered patch, such as 0002, from the number in next to the number in last. ' +
+        'For each patch, they read the commit named on its first line, with git show, and the diff below that line. ' +
+        'Each todo line must be a commit or a command they expect, and each patch must name a commit and hold a change they expect. ') +
+    (action === '--continue'
+      ? 'git diff --cached must show only changes they expect. ' +
+        'The saved message, in .git/rebase-merge/message or .git/rebase-apply/final-commit, must be one they expect. '
+      : '') +
+    'If either folder holds an autostash file, git stash show -p --include-untracked with the ID in it must show only changes they expect.',
   treeForm:
     'a git switch, checkout or rebase must run as a command of its own, so the guard can check what it would change: git as the first word, literal words, and no other command in the line. ' +
     'Outside single quotes it may hold none of $ ` { } * ? [ ] ( ) ~ ^ # < >, and no variable may come before git. It may not use git -c, --config-env, --exec-path, --git-dir, --work-tree or --bare. ' +
