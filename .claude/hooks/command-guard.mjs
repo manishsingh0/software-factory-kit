@@ -552,6 +552,11 @@ function substitutesOrRedirects(text) {
     }
     if (c === "'" || c === '"') {
       quote = c;
+    } else if ('{}*?[]()'.includes(c) || (c === '~' && (i === 0 || /[\s=:]/.test(text[i - 1])))) {
+      // The shell expands braces, globs and a leading ~ after this guard
+      // reads the words ({x,--body-file=k} becomes two words), and zsh runs
+      // code in =(...) and in glob qualifiers. A subshell hides the rest.
+      return true;
     } else if (c === '<' || c === '>') {
       const m = REDIRECT.exec(text.slice(i));
       const [, op, target] = m;
@@ -836,8 +841,8 @@ const MESSAGES = {
     'git pull runs outside the sandbox, so only a fast-forward of main from origin passes: git pull --ff-only, or git pull --ff-only origin main, with main checked out. ' +
     'Instead: run git switch main, then git pull --ff-only. To bring main into your branch, run git fetch origin, then git rebase origin/main.',
   shellForm:
-    'this command holds a command that runs outside the sandbox (git fetch, pull, push or ls-remote, or gh pr), so it may not use $(...), backticks, $\'...\', <(...), >(...), a here-document or a redirection to a file. ' +
-    'Instead: run each part as its own command and write each value literally. 2>&1, >/dev/null and 2>/dev/null are fine.',
+    'this command holds a command that runs outside the sandbox (git fetch, pull, push or ls-remote, or gh pr), so it may not use $(...), backticks, $\'...\', <(...), >(...), a here-document, a redirection to a file, a subshell, or an unquoted { } * ? [ ] or leading ~ that the shell would expand. ' +
+    'Instead: run each part as its own command, write each value literally, and quote any text that holds those characters. 2>&1, >/dev/null and 2>/dev/null are fine.',
   grep:
     'this recursive grep can read .env files and print their lines. ' +
     "Instead: add --exclude='.env*', which also covers .env.* and .envrc, or use rg or git grep, which skip files git ignores.",

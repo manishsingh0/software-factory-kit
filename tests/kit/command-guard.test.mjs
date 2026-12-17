@@ -182,6 +182,19 @@ const refused = [
   ['gap 1: substitution in another segment of an excluded command', 'echo "$(id)" && git push origin feat'],
   ['gap 1: substitution inside sh -c', `sh -c 'git push origin $(git branch --show-current)'`],
   ['gap 1: redirection inside bash -c', `bash -c "gh pr view 3 > /tmp/x"`],
+  // Fix for review finding R1-B1 and R1-M5: the shell rewrites unquoted
+  // braces, globs and a leading ~ after the guard reads the words, and zsh
+  // runs code in =(...) and glob qualifiers.
+  ['gap 1: a brace expansion that adds a delete of main', 'git push origin {feat,:main}'],
+  ['gap 1: a brace expansion that adds --force', 'git push origin {--force,main}'],
+  ['gap 1: a glob that the shell fills in to main', 'git push origin --force ma[i]n'],
+  ['gap 1: a ? glob in an excluded command', 'git ls-remote origin ma?n'],
+  ['gap 1: a * glob in an excluded command', 'git push origin feat*'],
+  ['gap 1: a leading ~ in an excluded command', 'gh pr view 12 --template ~/x'],
+  ['gap 1: a ~ after = in an excluded command', 'gh pr view 12 --template=~/x'],
+  ['gap 1: a zsh glob qualifier that runs code', `gh pr view 12 *(e:'touch /tmp/x':)`],
+  ['gap 1: a zsh =(...) process substitution', 'gh pr view 12 =(touch /tmp/x)'],
+  ['gap 1: an excluded command in a subshell', '(git push origin feat)'],
   ['gap 1: git -c sets a program for an excluded command', `git -c core.sshCommand='touch /tmp/x' push origin feat`],
   ['gap 1: git --exec-path on an excluded command', 'git --exec-path=/tmp/x fetch origin'],
   ['gap 1: git --config-env on an excluded command', 'git --config-env=core.sshCommand=X ls-remote origin main'],
@@ -296,6 +309,8 @@ const passed = [
   ['gap 1: push -u sets the upstream', 'git push -u origin feature-x'],
   ['gap 1: substitution in a command that runs in the sandbox', 'echo "$(date)" > /tmp/x'],
   ['gap 1: --repo is not --receive-pack', 'git push --repo origin feature-x'],
+  ['gap 1: a quoted glob in an excluded command', `git ls-remote origin 'refs/heads/*'`],
+  ['gap 1: an unquoted glob in a command that runs in the sandbox', 'ls *.md docs/{a,b}.md ~/x'],
 ];
 
 for (const [name, command] of refused) {
@@ -462,6 +477,22 @@ test('gap 4: a body file outside .review/ is refused', () => {
     assert.equal(r.status, 2, command);
     assert.match(r.stderr, /Refused by .*Instead/s, command);
   }
+});
+
+// Fix for review finding R1-B1: a brace or a ~ hides a body file from the
+// word check until the shell expands it.
+test('gap 4: a body file hidden by brace or tilde expansion is refused', () => {
+  const repo = fixture();
+  pushedBranch(repo, 'feat');
+  for (const command of [
+    'gh pr create --base main --title {x,--body-file=/etc/passwd}',
+    `gh pr create --base main --title {x,--body-file=.e}nv`,
+    'gh pr create --base main --title x -F ~/notes.md',
+  ]) {
+    assert.equal(runCommand(command, repo).status, 2, command);
+  }
+  const r = runCommand('gh pr create --base main --title "Fix {x} [y]? (z) ~" --body-file .review/pr-body.md', repo);
+  assert.equal(r.status, 0, r.stderr);
 });
 
 test('gap 4: a .env name hidden by quotes or a backslash is refused as a body file', () => {
