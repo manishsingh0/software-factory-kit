@@ -102,8 +102,10 @@ Some commands the guard refuses in Claude Code and sends to you. Its message end
 2. A `git switch`, `git checkout` or `git rebase` that would change one of the read-only paths listed above. Inside the sandbox, git can't write them: it would move the branch and leave old files behind. After the lead merges such a branch, you run `git switch main`, then `git pull --ff-only`.
 3. `git rebase --continue`, `--skip` or `--abort`. A sandboxed command can write the rebase's saved state, so the guard doesn't read it. Check that state before you run the command:
    - For `--continue` or `--skip` after a standard rebase, read each line of `.git/rebase-merge/git-rebase-todo`, `pick` and `exec` (`x`) lines included. Each must be a commit or a command you expect.
-   - After a rebase with `--apply`, `.git/rebase-apply/` holds numbered patch files, not a todo file. Read each patch, from the number in `next` to the number in `last`. The guard's own message doesn't say this yet.
+   - After a rebase with `--apply`, `.git/rebase-apply/` holds numbered patch files, such as `0002`, not a todo file. Read each patch from the number in `next` to the number in `last`. Read the commit named on its first line, with `git show`, and the diff below that line. git applies the commit while the file `rebasing` is there, and the diff once it is gone.
+   - For `--continue` only, `git diff --cached` must show only changes you expect. The saved message in `.git/rebase-merge/message` or `.git/rebase-apply/final-commit` must be one you expect: git commits both.
    - For `--abort`, check with `git reflog` that `orig-head` and `head-name` name the branch and commit from before the rebase.
+   - For all three: if either folder holds an `autostash` file, run `git stash show -p --include-untracked` with the ID in it. git applies that stash when the rebase ends.
 
 ### Guardrails and written rules
 
@@ -125,6 +127,11 @@ A guardrail stops a mistake by itself. A written rule relies on an agent to foll
 2. The switch check misses a command that the shell assembles, such as `git${IFS}switch`, `xargs git`, `git submodule foreach` or `git filter-branch`. The worst result is a half-switched folder. The hook files stay unwritable.
 3. `git restore`, `reset`, `stash`, `merge`, `cherry-pick` and `revert` aren't checked for read-only paths. None is pre-allowed, so Claude Code asks you first.
 4. The guard can't see what a script or a test runs.
+5. The rebase checks above miss some saved state that git reads when you resume:
+   - `.git/rebase-apply/apply-opt` holds options for each patch. A planted `--directory` moved where a patch landed in a test; `-R`, `--include` and `--exclude` can change it too.
+   - `.git/rebase-merge/strategy` names the merge strategy. A planted name might make git run a program from the work tree. Untested.
+   - `.git/rebase-merge/strategy_opts` can settle a conflict you never see.
+   - `head-name`, `author-script` and, with `--merge`, `update-refs` set the branch, the author and other branches the rebase moves.
 
 ## What the owner does
 
