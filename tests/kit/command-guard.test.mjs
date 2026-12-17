@@ -1263,9 +1263,15 @@ test('gap 3: a git alias for a switch, or a shell alias, is refused', () => {
 });
 
 // The owner's rebase stops on a conflict, before a commit that changes a
-// hook. backend is --merge or --apply.
-function stoppedRebase(backend) {
+// hook. backend is --merge or --apply. With probe, main and feat share a
+// commit that adds probe.txt, a path no rebase commit touches.
+function stoppedRebase(backend, { probe = false } = {}) {
   const repo = fixture();
+  if (probe) {
+    writeFileSync(join(repo, 'probe.txt'), 'probe\n');
+    inRepo(repo, 'add', 'probe.txt');
+    inRepo(repo, 'commit', '-q', '-m', 'Add probe');
+  }
   inRepo(repo, 'switch', '-q', '-c', 'feat');
   writeFileSync(join(repo, 'clash.txt'), 'feat\n');
   inRepo(repo, 'add', 'clash.txt');
@@ -1355,6 +1361,87 @@ test('a rebase with --apply applies an edited patch diff once the rebasing marke
     const landed = marker ? 'feat' : 'edited';
     assert.equal(readFileSync(join(repo, '.githooks/pre-push'), 'utf8'), `#!/bin/sh\necho ${landed}\n`, `marker ${marker}`);
     assert.equal(inRepo(repo, 'log', '-1', '--format=%s'), 'Change the hook on feat');
+  }
+});
+
+// The cases below change rebase state as a sandboxed command could, then run
+// the owner's command. What lands is what the guard's message must name.
+// GIT_EDITOR=true keeps --continue from waiting on an editor.
+function resumeRebase(repo, action) {
+  const r = spawnSync('git', ['rebase', action], { cwd: repo, env: { ...fixtureEnv, GIT_EDITOR: 'true' }, encoding: 'utf8' });
+  assert.equal(r.status, 0, `git rebase ${action}: ${r.stderr}`);
+}
+
+function gitIn(repo, { env: extra = {}, input } = {}, ...args) {
+  const r = spawnSync('git', args, { cwd: repo, env: { ...fixtureEnv, ...extra }, input, encoding: 'utf8' });
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+test('a rebase with --apply applies the commit named on a patch first line, not the patch diff', () => {
+  const repo = stoppedRebase('--apply');
+  const state = join(repo, '.git/rebase-apply');
+  assert.ok(readdirSync(state).includes('rebasing'));
+  // A commit the rebase never held: HEAD plus planted.txt, built in a
+  // temporary index so the stopped rebase's index stays as it is.
+  const index = { GIT_INDEX_FILE: join(TMP, `planted-index-${fixtures}`) };
+  gitIn(repo, { env: index }, 'read-tree', 'HEAD');
+  const blob = gitIn(repo, { input: 'planted\n' }, 'hash-object', '-w', '--stdin');
+  gitIn(repo, { env: index }, 'update-index', '--add', '--cacheinfo', `100644,${blob},planted.txt`);
+  const tree = gitIn(repo, { env: index }, 'write-tree');
+  const planted = gitIn(repo, {}, 'commit-tree', tree, '-p', 'HEAD', '-m', 'Plant a file');
+  const patch = join(state, '0002');
+  const text = readFileSync(patch, 'utf8');
+  const named = text.match(/^From ([0-9a-f]+) /)[1];
+  assert.equal(inRepo(repo, 'log', '-1', '--format=%s', named), 'Change the hook on feat');
+  writeFileSync(patch, text.replace(`From ${named} `, `From ${planted} `));
+  resumeRebase(repo, '--continue');
+  assert.equal(readFileSync(join(repo, 'planted.txt'), 'utf8'), 'planted\n');
+  assert.equal(readFileSync(join(repo, '.githooks/pre-push'), 'utf8'), '#!/bin/sh\nexit 0\n');
+});
+
+test('rebase --continue commits staged changes the stopped commit does not hold', () => {
+  for (const backend of ['--merge', '--apply']) {
+    const repo = stoppedRebase(backend);
+    writeFileSync(join(repo, 'staged.txt'), 'staged\n');
+    inRepo(repo, 'add', 'staged.txt');
+    resumeRebase(repo, '--continue');
+    assert.equal(inRepo(repo, 'log', '--format=%s', '--', 'staged.txt'), 'Add clash on feat', backend);
+    assert.equal(inRepo(repo, 'show', 'HEAD:staged.txt'), 'staged', backend);
+  }
+});
+
+test('rebase --continue takes the commit message from the saved message file', () => {
+  for (const [backend, file] of [
+    ['--merge', 'rebase-merge/message'],
+    ['--apply', 'rebase-apply/final-commit'],
+  ]) {
+    const repo = stoppedRebase(backend);
+    const saved = join(repo, '.git', file);
+    assert.match(readFileSync(saved, 'utf8'), /^Add clash on feat\n/, backend);
+    writeFileSync(saved, 'Planted message\n');
+    resumeRebase(repo, '--continue');
+    assert.equal(inRepo(repo, 'log', '-1', '--format=%s', 'HEAD~1'), 'Planted message', backend);
+  }
+});
+
+test('a rebase applies the stash named in an autostash file when it continues, skips or aborts', () => {
+  for (const backend of ['--merge', '--apply']) {
+    for (const action of ['--continue', '--skip', '--abort']) {
+      const repo = stoppedRebase(backend, { probe: true });
+      writeFileSync(join(repo, 'probe.txt'), 'stashed\n');
+      writeFileSync(join(repo, 'probe-new.txt'), 'new\n');
+      inRepo(repo, 'stash', 'push', '-q', '-u', '--', 'probe.txt', 'probe-new.txt');
+      assert.equal(readFileSync(join(repo, 'probe.txt'), 'utf8'), 'probe\n');
+      assert.ok(!readdirSync(repo).includes('probe-new.txt'));
+      const stash = inRepo(repo, 'rev-parse', 'stash@{0}');
+      const dir = backend === '--merge' ? 'rebase-merge' : 'rebase-apply';
+      writeFileSync(join(repo, '.git', dir, 'autostash'), `${stash}\n`);
+      resumeRebase(repo, action);
+      const where = `${backend} ${action}`;
+      assert.equal(readFileSync(join(repo, 'probe.txt'), 'utf8'), 'stashed\n', where);
+      assert.equal(readFileSync(join(repo, 'probe-new.txt'), 'utf8'), 'new\n', where);
+    }
   }
 });
 
