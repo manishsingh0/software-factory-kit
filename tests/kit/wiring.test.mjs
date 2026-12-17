@@ -318,7 +318,8 @@ const REVIEW_ID = /\bR[0-9]+-[A-Za-z]+[0-9]+\b|review findings? R[0-9]/;
 // rule files the lead edits only within the kit's rules, and each shipped
 // file that no step of the flow fills in. Left out: README.md and
 // scripts/check and check-fast, which the adopter and bootstrap fill in;
-// every other docs/ file, which ships as a template; .claude/settings.json
+// every other docs/ file, the two templates included, which ships for the
+// lead and the owner to fill in or copy; .claude/settings.json
 // and .github/workflows/check.yml, which bootstrap edits.
 const REVIEW_ID_SCANNED = [
   'AGENTS.md',
@@ -359,8 +360,10 @@ test("an adopter's own file never fails the review-ID scan, and a kit rule file 
       mkdirSync(join(dir, dirname(path)), { recursive: true });
       writeFileSync(join(dir, path), read(path));
     }
-    mkdirSync(join(dir, 'docs'), { recursive: true });
-    writeFileSync(join(dir, 'docs/robot.md'), probe);
+    // An adopter's files, in docs/ and beside the kit's own agents and tests.
+    for (const path of ['docs/robot.md', '.claude/agents/robot.md', 'tests/kit/robot.test.mjs']) {
+      writeFileSync(join(dir, path), probe);
+    }
     assert.deepEqual(reviewIdHits(dir), []);
     writeFileSync(join(dir, 'AGENTS.md'), `${read('AGENTS.md')}${probe}`);
     assert.deepEqual(reviewIdHits(dir), ['AGENTS.md']);
