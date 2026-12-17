@@ -1305,9 +1305,8 @@ const MESSAGES = {
         'They also check that head-name names that branch. git reflog shows both.'
       : 'First the owner reads what the rebase will apply. ' +
         'In .git/rebase-merge/, that is every line of the todo file, pick and exec (x) lines included. ' +
-        'In .git/rebase-apply/, it is each numbered patch, such as 0002, from the number in next to the number in last, ' +
-        'and the commit named on its first line. ' +
-        'Each todo line must be a commit or a command they expect, and each patch must name a commit they expect.'),
+        'In .git/rebase-apply/, it is each numbered patch, such as 0002, from the number in next to the number in last. ' +
+        'Each todo line must be a commit or a command they expect, and each patch must be a change they expect.'),
   treeForm:
     'a git switch, checkout or rebase must run as a command of its own, so the guard can check what it would change: git as the first word, literal words, and no other command in the line. ' +
     'Outside single quotes it may hold none of $ ` { } * ? [ ] ( ) ~ ^ # < >, and no variable may come before git. It may not use git -c, --config-env, --exec-path, --git-dir, --work-tree or --bare. ' +

@@ -1297,9 +1297,8 @@ function assertRebaseResume(repo, command, action) {
         'They also check that head-name names that branch. git reflog shows both.'
       : 'First the owner reads what the rebase will apply. ' +
         'In .git/rebase-merge/, that is every line of the todo file, pick and exec (x) lines included. ' +
-        'In .git/rebase-apply/, it is each numbered patch, such as 0002, from the number in next to the number in last, ' +
-        'and the commit named on its first line. ' +
-        'Each todo line must be a commit or a command they expect, and each patch must name a commit they expect.';
+        'In .git/rebase-apply/, it is each numbered patch, such as 0002, from the number in next to the number in last. ' +
+        'Each todo line must be a commit or a command they expect, and each patch must be a change they expect.';
   const message =
     `git rebase ${action} acts on the state a rebase saved in .git/rebase-merge/ or .git/rebase-apply/. ` +
     'A sandboxed command can write that state, so the guard does not read it. ' +
@@ -1329,29 +1328,34 @@ test('a rebase resume message names what the owner reads in each rebase folder',
       assert.match(r.stderr, /In \.git\/rebase-merge\/, that is every line of the todo file,/);
       assert.match(
         r.stderr,
-        /In \.git\/rebase-apply\/, it is each numbered patch, [^.]*from the number in next to the number in last, and the commit named on its first line\./,
+        /In \.git\/rebase-apply\/, it is each numbered patch, [^.]*from the number in next to the number in last\./,
       );
+      assert.match(r.stderr, /each patch must be a change they expect\./);
     }
   }
 });
 
-// Why the message names the commit on a patch's first line: git rebase
-// --apply rebuilds each patch from the commit that line names, so an edit
-// to the diff body never lands.
-test('a rebase with --apply applies the commit a patch names, not its edited diff body', () => {
-  const repo = stoppedRebase('--apply');
-  const state = join(repo, '.git/rebase-apply');
-  assert.equal(readFileSync(join(state, 'next'), 'utf8').trim(), '1');
-  assert.equal(readFileSync(join(state, 'last'), 'utf8').trim(), '2');
-  const patch = join(state, '0002');
-  const text = readFileSync(patch, 'utf8');
-  assert.match(text, /^From [0-9a-f]{40} /);
-  assert.ok(text.includes('+echo feat\n'), text);
-  writeFileSync(patch, text.replace('+echo feat\n', '+echo edited\n'));
-  const resumed = spawnSync('git', ['rebase', '--continue'], { cwd: repo, env: { ...fixtureEnv, GIT_EDITOR: 'true' }, encoding: 'utf8' });
-  assert.equal(resumed.status, 0, resumed.stderr);
-  assert.equal(readFileSync(join(repo, '.githooks/pre-push'), 'utf8'), '#!/bin/sh\necho feat\n');
-  assert.equal(inRepo(repo, 'log', '-1', '--format=%s'), 'Change the hook on feat');
+// Why the owner reads each patch's diff, not only the commit on its first
+// line. git rebase --apply rebuilds a patch from that commit only while
+// .git/rebase-apply/rebasing exists. A sandboxed command can delete that
+// file, and then git applies the edited diff under the commit's message.
+test('a rebase with --apply applies an edited patch diff once the rebasing marker is gone', () => {
+  for (const marker of [true, false]) {
+    const repo = stoppedRebase('--apply');
+    const state = join(repo, '.git/rebase-apply');
+    assert.equal(readFileSync(join(state, 'next'), 'utf8').trim(), '1');
+    assert.equal(readFileSync(join(state, 'last'), 'utf8').trim(), '2');
+    const patch = join(state, '0002');
+    const text = readFileSync(patch, 'utf8');
+    assert.ok(text.includes('+echo feat\n'), text);
+    writeFileSync(patch, text.replace('+echo feat\n', '+echo edited\n'));
+    if (!marker) rmSync(join(state, 'rebasing'));
+    const resumed = spawnSync('git', ['rebase', '--continue'], { cwd: repo, env: { ...fixtureEnv, GIT_EDITOR: 'true' }, encoding: 'utf8' });
+    assert.equal(resumed.status, 0, resumed.stderr);
+    const landed = marker ? 'feat' : 'edited';
+    assert.equal(readFileSync(join(repo, '.githooks/pre-push'), 'utf8'), `#!/bin/sh\necho ${landed}\n`, `marker ${marker}`);
+    assert.equal(inRepo(repo, 'log', '-1', '--format=%s'), 'Change the hook on feat');
+  }
 });
 
 test('gap 3: text planted in a rebase state folder never reaches the guard', () => {
