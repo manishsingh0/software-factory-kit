@@ -3,7 +3,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1295,8 +1295,11 @@ function assertRebaseResume(repo, command, action) {
     action === '--abort'
       ? 'First the owner checks that orig-head there is the commit the branch held before the rebase. ' +
         'They also check that head-name names that branch. git reflog shows both.'
-      : 'First the owner reads every line of the todo file there, pick and exec (x) lines included. ' +
-        'Each line must be a commit or a command they expect.';
+      : 'First the owner reads what the rebase will apply. ' +
+        'In .git/rebase-merge/, that is every line of the todo file, pick and exec (x) lines included. ' +
+        'In .git/rebase-apply/, it is each numbered patch, such as 0002, from the number in next to the number in last, ' +
+        'and the commit named on its first line. ' +
+        'Each todo line must be a commit or a command they expect, and each patch must name a commit they expect.';
   const message =
     `git rebase ${action} acts on the state a rebase saved in .git/rebase-merge/ or .git/rebase-apply/. ` +
     'A sandboxed command can write that state, so the guard does not read it. ' +
@@ -1314,6 +1317,41 @@ test('gap 3: a rebase under way goes to the owner to continue, skip or abort', (
   }
   // Outside a work tree, git only prints an error.
   for (const action of ['--continue', '--skip', '--abort']) assertPasses(NEUTRAL, `git rebase ${action}`);
+});
+
+test('a rebase resume message names what the owner reads in each rebase folder', () => {
+  // --merge saves a todo file; --apply saves numbered patches and no todo.
+  for (const backend of ['--merge', '--apply']) {
+    const repo = stoppedRebase(backend);
+    for (const action of ['--continue', '--skip']) {
+      const r = runCommand(`git rebase ${action}`, repo);
+      assert.equal(r.status, 2, `${backend} ${action}: ${r.stderr}`);
+      assert.match(r.stderr, /In \.git\/rebase-merge\/, that is every line of the todo file,/);
+      assert.match(
+        r.stderr,
+        /In \.git\/rebase-apply\/, it is each numbered patch, [^.]*from the number in next to the number in last, and the commit named on its first line\./,
+      );
+    }
+  }
+});
+
+// Why the message names the commit on a patch's first line: git rebase
+// --apply rebuilds each patch from the commit that line names, so an edit
+// to the diff body never lands.
+test('a rebase with --apply applies the commit a patch names, not its edited diff body', () => {
+  const repo = stoppedRebase('--apply');
+  const state = join(repo, '.git/rebase-apply');
+  assert.equal(readFileSync(join(state, 'next'), 'utf8').trim(), '1');
+  assert.equal(readFileSync(join(state, 'last'), 'utf8').trim(), '2');
+  const patch = join(state, '0002');
+  const text = readFileSync(patch, 'utf8');
+  assert.match(text, /^From [0-9a-f]{40} /);
+  assert.ok(text.includes('+echo feat\n'), text);
+  writeFileSync(patch, text.replace('+echo feat\n', '+echo edited\n'));
+  const resumed = spawnSync('git', ['rebase', '--continue'], { cwd: repo, env: { ...fixtureEnv, GIT_EDITOR: 'true' }, encoding: 'utf8' });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(readFileSync(join(repo, '.githooks/pre-push'), 'utf8'), '#!/bin/sh\necho feat\n');
+  assert.equal(inRepo(repo, 'log', '-1', '--format=%s'), 'Change the hook on feat');
 });
 
 test('gap 3: text planted in a rebase state folder never reaches the guard', () => {
