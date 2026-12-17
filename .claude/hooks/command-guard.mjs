@@ -28,6 +28,11 @@
 //      gh pr merge --delete-branch; an excluded git command in a bare repo
 //      or inside .git/; a command that could move origin/main
 //      (update-ref, replace, a push to a repo other than origin).
+//  10. a git switch, checkout or rebase that would change .githooks/,
+//      .claude/settings.json or .claude/hooks/, which the sandbox keeps
+//      read-only, so git would half-apply it.
+// Classes 9 and 10 send some commands to the owner. That route comes last,
+// after every other check has passed.
 // It reads the command text only, never a script the command runs, so a
 // committed script may still load .env or set core.hooksPath.
 // Node built-ins only. Exit 2 blocks the call and hands stderr to Claude Code.
@@ -35,7 +40,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const NAME = '.claude/hooks/command-guard.mjs';
@@ -807,11 +812,258 @@ function bodyFileVerdict(ex, dir) {
   return files.every((f) => underReview(f, dir)) ? null : 'bodyFile';
 }
 
+// Class 10. The sandbox keeps these paths read-only. A sandboxed git
+// switch, checkout or rebase that would change one cannot write it, yet
+// exits 0 and moves HEAD: the tree is left half-applied. So the guard reads
+// what the command would change, and sends it to the owner when that
+// touches a read-only path. When it cannot tell, it does the same.
+const READ_ONLY = ['.githooks', '.claude/settings.json', '.claude/hooks'];
+const READ_ONLY_SHOWN = ['.githooks/', '.claude/settings.json', '.claude/hooks/'];
+const EMPTY_TREE = 'empty';
+
+// Each command's options: a long name maps to true when it takes a value
+// (the next word, or after "="); a short letter maps to its long name.
+// "rest" takes only the rest of the cluster. git accepts any unique prefix
+// of a long name. An option not listed here makes the guard unsure.
+const SWITCH_OPTIONS = {
+  long: {
+    '--create': true, '--force-create': true, '--orphan': true, '--conflict': true,
+    '--detach': false, '--guess': false, '--no-guess': false, '--track': false, '--no-track': false,
+    '--merge': false, '--quiet': false, '--progress': false, '--no-progress': false,
+    '--force': false, '--discard-changes': false, '--recurse-submodules': false,
+    '--no-recurse-submodules': false, '--ignore-other-worktrees': false,
+    '--overwrite-ignore': false, '--no-overwrite-ignore': false,
+  },
+  short: { c: '--create', C: '--force-create', d: '--detach', t: '--track', m: '--merge', q: '--quiet', f: '--force' },
+};
+const CHECKOUT_OPTIONS = {
+  long: {
+    '-b': true, '-B': true, '--orphan': true, '--conflict': true, '--pathspec-from-file': true,
+    '--pathspec-file-nul': false, '--detach': false, '--guess': false, '--no-guess': false,
+    '--track': false, '--no-track': false, '--merge': false, '--quiet': false, '--progress': false,
+    '--no-progress': false, '--force': false, '--ours': false, '--theirs': false, '--patch': false,
+    '--ignore-skip-worktree-bits': false, '--ignore-other-worktrees': false,
+    '--overwrite-ignore': false, '--no-overwrite-ignore': false, '--recurse-submodules': false,
+    '--no-recurse-submodules': false, '--overlay': false, '--no-overlay': false, '-l': false,
+  },
+  short: { b: '-b', B: '-B', q: '--quiet', f: '--force', t: '--track', l: '-l', m: '--merge', p: '--patch', 2: '--ours', 3: '--theirs' },
+};
+const REBASE_OPTIONS = {
+  long: {
+    '--onto': true, '--strategy': true, '--strategy-option': true, '--exec': true, '--whitespace': true, '--trailer': true,
+    '--keep-base': false, '--continue': false, '--skip': false, '--abort': false, '--quit': false,
+    '--edit-todo': false, '--show-current-patch': false, '--apply': false, '--merge': false,
+    '--empty': false, '--keep-empty': false, '--no-keep-empty': false, '--reapply-cherry-picks': false,
+    '--no-reapply-cherry-picks': false, '--allow-empty-message': false, '--gpg-sign': false,
+    '--no-gpg-sign': false, '--quiet': false, '--verbose': false, '--stat': false, '--no-stat': false,
+    '--verify': false, '--no-verify': false, '--force-rebase': false, '--no-ff': false,
+    '--fork-point': false, '--no-fork-point': false, '--ignore-whitespace': false,
+    '--committer-date-is-author-date': false, '--ignore-date': false, '--reset-author-date': false,
+    '--signoff': false, '--interactive': false, '--rebase-merges': false, '--no-rebase-merges': false,
+    '--root': false, '--autosquash': false, '--no-autosquash': false, '--autostash': false,
+    '--no-autostash': false, '--reschedule-failed-exec': false, '--no-reschedule-failed-exec': false,
+    '--update-refs': false, '--no-update-refs': false,
+  },
+  short: { i: '--interactive', m: '--merge', s: '--strategy', X: '--strategy-option', x: '--exec', q: '--quiet', v: '--verbose', n: '--no-stat', f: '--force-rebase', r: '--rebase-merges', k: '--keep-empty', S: 'rest', C: 'rest' },
+};
+const REBASE_ACTIONS = ['--continue', '--skip', '--abort', '--quit', '--edit-todo', '--show-current-patch'];
+
+// Splits args into options and operands as git's option parser does.
+// Returns null for an option the table does not hold.
+function parseOptions(args, table) {
+  const options = new Map();
+  const operands = [];
+  let paths = null;
+  for (let j = 0; j < args.length; j += 1) {
+    const w = args[j];
+    if (w === '--') {
+      paths = args.slice(j + 1);
+      break;
+    }
+    if (w.startsWith('--')) {
+      const eq = w.indexOf('=');
+      const name = eq < 0 ? w : w.slice(0, eq);
+      const names = Object.hasOwn(table.long, name) ? [name] : Object.keys(table.long).filter((n) => n.startsWith('--') && n.startsWith(name));
+      if (names.length !== 1) return null;
+      const takesValue = table.long[names[0]];
+      const value = eq >= 0 ? w.slice(eq + 1) : takesValue ? args[(j += 1)] : '';
+      if (value === undefined) return null;
+      options.set(names[0], value);
+    } else if (w.startsWith('-') && w.length > 1) {
+      for (let k = 1; k < w.length; k += 1) {
+        const long = table.short[w[k]];
+        if (long === undefined) return null;
+        if (long === 'rest') break;
+        if (table.long[long]) {
+          const value = k + 1 < w.length ? w.slice(k + 1) : args[(j += 1)];
+          if (value === undefined) return null;
+          options.set(long, value);
+          break;
+        }
+        options.set(long, '');
+      }
+    } else {
+      operands.push(w);
+    }
+  }
+  return { options, operands, paths };
+}
+
+// The read-only entries of a commit's tree: path -> "mode object".
+function readOnlyEntries(top, commit) {
+  if (commit === EMPTY_TREE) return new Map();
+  const r = gitAt(top, 'ls-tree', '-r', '-z', commit, '--', ...READ_ONLY);
+  if (r.status !== 0) throw new Error(r.stderr);
+  return treeHooks(r.stdout, 2);
+}
+
+function firstDifference(top, a, b) {
+  const x = readOnlyEntries(top, a);
+  const y = readOnlyEntries(top, b);
+  return [...new Set([...x.keys(), ...y.keys()])].sort().find((k) => x.get(k) !== y.get(k)) ?? null;
+}
+
+const commitOf = (top, name) => {
+  const r = gitAt(top, 'rev-parse', '--verify', '--quiet', `${name}^{commit}`);
+  return r.status === 0 ? r.stdout.trim() : null;
+};
+
+// What git switch or git checkout would check out for a name: a local
+// branch, then any commit, then the one remote branch of that name, which
+// git would track (unless --no-guess).
+function targetOf(top, name, guess) {
+  const ref = name === '-' ? '@{-1}' : name;
+  const found = commitOf(top, `refs/heads/${ref}`) ?? commitOf(top, ref);
+  if (found || !guess) return found;
+  const remote = gitAt(top, 'for-each-ref', '--format=%(objectname)', `refs/remotes/*/${ref}`);
+  const lines = remote.status === 0 ? remote.stdout.split('\n').filter(Boolean) : [];
+  return lines.length === 1 ? lines[0] : null;
+}
+
+// The path that a pathspec could write under a read-only path, or null.
+// A pattern or pathspec magic could match one, so it counts. macOS disks
+// ignore letter case, so the compare does too.
+function pathTouches(top, dir, spec) {
+  if (spec.startsWith(':') || /[*?[\\]/.test(spec)) return spec;
+  const rel = relative(top, resolve(realpathSync(dir), spec)).split(sep).join('/').toLowerCase();
+  if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return null;
+  return READ_ONLY.some((p) => rel === '' || rel === p || rel.startsWith(`${p}/`) || p.startsWith(`${rel}/`)) ? spec : null;
+}
+
+class Unsure extends Error {}
+const need = (value) => {
+  if (value === null || value === undefined) throw new Unsure();
+  return value;
+};
+
+function switchChange(top, head, args) {
+  const p = need(parseOptions(args, SWITCH_OPTIONS));
+  const operands = [...p.operands, ...(p.paths ?? [])];
+  if (p.options.has('--orphan')) return firstDifference(top, head, EMPTY_TREE);
+  if (p.options.has('--create') || p.options.has('--force-create')) {
+    // With no start point, the new branch starts at HEAD: nothing changes.
+    return operands.length === 0 ? null : firstDifference(top, head, need(commitOf(top, operands[0])));
+  }
+  if (operands.length === 0) return null;
+  const guess = !p.options.has('--no-guess') && !p.options.has('--detach');
+  return firstDifference(top, head, need(targetOf(top, operands[0], guess)));
+}
+
+function checkoutChange(top, head, args, dir) {
+  const p = need(parseOptions(args, CHECKOUT_OPTIONS));
+  if (p.options.has('--pathspec-from-file')) throw new Unsure();
+  const touched = (paths) => paths.map((s) => pathTouches(top, dir, s)).find(Boolean) ?? null;
+  if (p.paths !== null) return touched(p.paths);
+  const ops = p.operands;
+  if (p.options.has('-b') || p.options.has('-B') || p.options.has('--orphan')) {
+    return ops.length === 0 ? null : firstDifference(top, head, need(commitOf(top, ops[0])));
+  }
+  if (ops.length === 0) return null;
+  const ref = ops[0] === '-' ? '@{-1}' : ops[0];
+  const commit = commitOf(top, `refs/heads/${ref}`) ?? commitOf(top, ref);
+  if (commit) return ops.length === 1 ? firstDifference(top, head, commit) : touched(ops.slice(1));
+  // A single name that is no commit may be a remote branch git would track.
+  const remote = ops.length === 1 && !p.options.has('--no-guess') ? targetOf(top, ops[0], true) : null;
+  return remote ? firstDifference(top, head, remote) : touched(ops);
+}
+
+function rebaseChange(top, head, args) {
+  const p = need(parseOptions(args, REBASE_OPTIONS));
+  // A rebase under way continues what its start allowed.
+  if (REBASE_ACTIONS.some((a) => p.options.has(a))) return null;
+  const ops = [...p.operands, ...(p.paths ?? [])];
+  if (ops.length > 2) throw new Unsure();
+  const root = p.options.has('--root');
+  let tip = need(head);
+  if (ops.length === 2) {
+    // git rebase <upstream> <branch> first switches to <branch>.
+    tip = need(targetOf(top, ops[1], false));
+    const moved = firstDifference(top, head, tip);
+    if (moved) return moved;
+  }
+  const upstream = root ? null : need(commitOf(top, ops[0] ?? '@{upstream}'));
+  const base = root ? null : need(mergeBase(top, upstream, tip));
+  let onto = upstream ?? EMPTY_TREE;
+  if (p.options.has('--onto')) onto = need(commitOf(top, p.options.get('--onto')));
+  else if (p.options.has('--keep-base')) onto = base;
+  // With no upstream named, git uses the fork point, which this check does
+  // not model, so the rebase counts as one that does work.
+  const forkPoint = p.options.has('--fork-point') || (ops.length === 0 && !p.options.has('--no-fork-point'));
+  const forced = ['--force-rebase', '--no-ff', '--interactive', '--root', '--exec'].some((o) => p.options.has(o));
+  // The upstream is already in the branch: git says it is up to date.
+  if (!forced && !forkPoint && onto === upstream && base === upstream) return null;
+  const moved = firstDifference(top, tip, onto);
+  if (moved) return moved;
+  // The replayed commits rewrite any read-only path they changed.
+  for (const [k, path] of READ_ONLY.entries()) {
+    const r = gitAt(top, 'rev-list', '-1', root ? tip : `${base}..${tip}`, '--', path);
+    if (r.status !== 0) throw new Unsure();
+    if (r.stdout.trim() !== '') return READ_ONLY_SHOWN[k];
+  }
+  return null;
+}
+
+function mergeBase(top, a, b) {
+  const r = gitAt(top, 'merge-base', a, b);
+  return r.status === 0 ? r.stdout.trim() : null;
+}
+
+function halfApplyVerdict(words, cwd) {
+  const git = gitSub(words);
+  if (!git || !['switch', 'checkout', 'rebase'].includes(git.sub)) return null;
+  const at = words.findIndex(isGit);
+  const globals = words.slice(at + 1, words.length - git.args.length - 1);
+  // A variable or a global option could point git at another tree.
+  if (words.slice(0, at).some((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w))) return 'halfApplyUnsure';
+  if (globals.some((w) => PROGRAM_GLOBALS.some((o) => w === o || w.startsWith(`${o}=`)))) return 'halfApplyUnsure';
+  if (git.args.some(dynamic)) return 'halfApplyUnsure';
+  const dir = gitDir(words, cwd);
+  if (dir === null) return 'halfApplyUnsure';
+  const state = repoState(dir);
+  if (state === 'outside' || state === 'git-dir') return null;
+  if (state === 'error') return 'halfApplyUnsure';
+  try {
+    const top = gitAt(dir, 'rev-parse', '--show-toplevel');
+    if (top.status !== 0) return 'halfApplyUnsure';
+    const root = top.stdout.trim();
+    // An unborn HEAD has an empty tree.
+    const head = commitOf(root, 'HEAD') ?? (gitAt(root, 'symbolic-ref', '--quiet', 'HEAD').status === 0 ? EMPTY_TREE : null);
+    const change =
+      git.sub === 'switch' ? switchChange(root, need(head), git.args)
+        : git.sub === 'checkout' ? checkoutChange(root, need(head), git.args, dir)
+          : rebaseChange(root, head === EMPTY_TREE ? null : head, git.args);
+    return change ? `halfApply:${change}` : null;
+  } catch {
+    return 'halfApplyUnsure';
+  }
+}
+
 // These verdicts send the command to the owner, who runs it in their own
 // shell, where no guard runs. So one is returned only after every segment
 // and nested string has passed every other check: a command that another
 // rule refuses gets that rule's message, never the owner route.
-const OWNER_ROUTED = new Set(['hooksChanged', 'hooksBase']);
+const OWNER_ROUTED = new Set(['hooksChanged', 'hooksBase', 'halfApply', 'halfApplyUnsure']);
+const verdictKind = (why) => why.split(':')[0];
 
 function gitVerdict(text, agentType, cwd) {
   const owner = { verdict: null };
@@ -823,7 +1075,7 @@ function gitVerdict(text, agentType, cwd) {
 function scan(text, agentType, cwd, depth, owner) {
   let dir = cwd;
   const defer = (why) => {
-    if (!OWNER_ROUTED.has(why)) return why;
+    if (!why || !OWNER_ROUTED.has(verdictKind(why))) return why;
     owner.verdict ??= why;
     return null;
   };
@@ -858,6 +1110,8 @@ function scan(text, agentType, cwd, depth, owner) {
     if (gh) return gh;
     const risky = gitRiskyOption(words);
     if (risky) return risky;
+    const half = defer(halfApplyVerdict(words, dir));
+    if (half) return half;
     if (grepReadsEnv(words)) return 'grep';
     if (searchReadsIgnored(words)) return 'ignored';
     if (depth < 3) {
@@ -894,6 +1148,11 @@ const MESSAGES = {
     `\`.githooks/\` differs from main, so this command would run hooks that main never reviewed. Instead: ask the owner to run \`${command}\` in their own shell.`,
   hooksBase: (command) =>
     'this command runs outside the sandbox, and the guard cannot check `.githooks/`: HEAD and origin/main have no merge base, or a git call failed. ' +
+    `Instead: ask the owner to run \`${command}\` in their own shell.`,
+  halfApply: (command, path) =>
+    `this command would change \`${path}\`, which the sandbox keeps read-only, so git would half-apply it. Instead: ask the owner to run \`${command}\` in their own shell.`,
+  halfApplyUnsure: (command) =>
+    'the guard cannot tell whether this command would change `.githooks/`, `.claude/settings.json` or `.claude/hooks/`, which the sandbox keeps read-only, so git could half-apply it: a git call failed, a name did not resolve, the shell fills in a value, or an option is unknown to the guard. ' +
     `Instead: ask the owner to run \`${command}\` in their own shell.`,
   fetch:
     'git fetch runs outside the sandbox, and a refspec can rewrite any ref, origin/main included. Only git fetch, git fetch origin and git fetch origin <branch> pass, with --prune, -p, --quiet or -q. ' +
@@ -990,7 +1249,11 @@ function main() {
   if (typeof command !== 'string') unreadable();
   const cwd = typeof input?.cwd === 'string' ? input.cwd : process.cwd();
   const why = verdict(command, input?.agent_type, cwd);
-  if (why) refuse(typeof MESSAGES[why] === 'function' ? MESSAGES[why](command) : MESSAGES[why]);
+  if (!why) return;
+  // A verdict may carry a detail after its kind: "halfApply:<path>".
+  const kind = verdictKind(why);
+  const detail = why.slice(kind.length + 1);
+  refuse(typeof MESSAGES[kind] === 'function' ? MESSAGES[kind](command, detail) : MESSAGES[kind]);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

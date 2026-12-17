@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const GUARD = fileURLToPath(new URL('../../.claude/hooks/command-guard.mjs', import.meta.url));
@@ -891,4 +891,170 @@ test('gap 5: the key file refusal keeps the commit message advice', () => {
 test('gap 1: each refusal says why and names the safe route', () => {
   assert.match(runCommand('git push origin --exec=x feat').stderr, /run a program it names.*Instead: drop the option/s);
   assert.match(runCommand('gh pr view 3 > /tmp/x').stderr, /runs outside the sandbox.*Instead: run each part as its own command/s);
+});
+
+// Gap 3: the sandbox keeps .githooks/, .claude/settings.json and
+// .claude/hooks/ read-only. A switch, checkout or rebase that would change
+// one of them half-applies: git cannot replace the file, yet exits 0 and
+// moves HEAD. So the guard sends such a command to the owner.
+const HALF_UNKNOWN = /the guard cannot tell whether this command would change/;
+
+function assertHalfApplied(repo, command, path) {
+  const r = runCommand(command, repo);
+  assert.equal(r.status, 2, `${command}: ${r.stderr}`);
+  const message = `this command would change \`${path}\`, which the sandbox keeps read-only, so git would half-apply it. Instead: ask the owner to run \`${command}\` in their own shell.`;
+  assert.ok(r.stderr.includes(message), `${command}: ${r.stderr}`);
+}
+
+function assertPasses(repo, command) {
+  const r = runCommand(command, repo);
+  assert.equal(r.status, 0, `${command}: ${r.stderr}`);
+}
+
+// Adds a branch from main with one commit that writes file, then checks out
+// main again.
+function branchWith(repo, name, file, text = 'changed\n') {
+  inRepo(repo, 'switch', '-q', '-c', name, 'main');
+  mkdirSync(dirname(join(repo, file)), { recursive: true });
+  writeFileSync(join(repo, file), text);
+  inRepo(repo, 'add', file);
+  inRepo(repo, 'commit', '-q', '-m', `Change ${file}`);
+  inRepo(repo, 'switch', '-q', 'main');
+}
+
+test('gap 3: a switch or checkout to a branch that differs in a read-only path is refused', () => {
+  const repo = fixture();
+  branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
+  branchWith(repo, 'settings', '.claude/settings.json', '{}\n');
+  branchWith(repo, 'guard', '.claude/hooks/command-guard.mjs', '// guard\n');
+  assertHalfApplied(repo, 'git switch hooks', '.githooks/pre-push');
+  assertHalfApplied(repo, 'git switch settings', '.claude/settings.json');
+  assertHalfApplied(repo, 'git checkout guard', '.claude/hooks/command-guard.mjs');
+  // With -c or -C and a start point, the start point is the target.
+  assertHalfApplied(repo, 'git switch -c new hooks', '.githooks/pre-push');
+  assertHalfApplied(repo, 'git switch --force-create=new settings', '.claude/settings.json');
+  assertHalfApplied(repo, 'git checkout -b new guard', '.claude/hooks/command-guard.mjs');
+  assertHalfApplied(repo, 'git switch --detach hooks', '.githooks/pre-push');
+  // The checks run in the repo after cd and git -C, and inside sh -c.
+  assertHalfApplied(NEUTRAL, `cd ${repo} && git switch hooks`, '.githooks/pre-push');
+  assertHalfApplied(NEUTRAL, `git -C ${repo} switch hooks`, '.githooks/pre-push');
+  assertHalfApplied(repo, `sh -c 'git switch hooks'`, '.githooks/pre-push');
+  // git switch --orphan empties the tree, .githooks/ included.
+  assertHalfApplied(repo, 'git switch --orphan lone', '.githooks/pre-push');
+});
+
+test('gap 3: a switch to a branch only origin has, and back with -, is checked too', () => {
+  const repo = fixture();
+  branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
+  inRepo(repo, 'update-ref', 'refs/remotes/origin/remote-hooks', 'hooks');
+  assertHalfApplied(repo, 'git switch remote-hooks', '.githooks/pre-push');
+  assertHalfApplied(repo, 'git checkout remote-hooks', '.githooks/pre-push');
+  inRepo(repo, 'switch', '-q', 'hooks');
+  inRepo(repo, 'switch', '-q', 'main');
+  assertHalfApplied(repo, 'git switch -', '.githooks/pre-push');
+});
+
+test('gap 3: a checkout of read-only paths from a tree or the index is refused', () => {
+  const repo = fixture();
+  pushedBranch(repo, 'feat');
+  assertHalfApplied(repo, 'git checkout main -- .githooks/pre-push', '.githooks/pre-push');
+  assertHalfApplied(repo, 'git checkout -- .githooks/pre-push', '.githooks/pre-push');
+  assertHalfApplied(repo, 'git checkout main .githooks', '.githooks');
+  // A folder that holds a read-only path, or a pattern, could match it.
+  assertHalfApplied(repo, 'git checkout -- .', '.');
+  assertHalfApplied(repo, 'git checkout main -- .claude', '.claude');
+  assertHalfApplied(repo, `git checkout main -- '.git*'`, '.git*');
+  assertHalfApplied(repo, 'git checkout main -- .GITHOOKS/pre-push', '.GITHOOKS/pre-push');
+  mkdirSync(join(repo, 'sub'));
+  assertHalfApplied(join(repo, 'sub'), 'git checkout main -- ../.githooks/pre-push', '../.githooks/pre-push');
+});
+
+test('gap 3: a rebase that would change a read-only path is refused', () => {
+  const repo = fixture();
+  pushedBranch(repo, 'feat');
+  inRepo(repo, 'switch', '-q', 'main');
+  writeFileSync(join(repo, '.githooks/pre-push'), '#!/bin/sh\necho reviewed\n');
+  inRepo(repo, 'commit', '-q', '-am', 'Change the hook on main');
+  inRepo(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  inRepo(repo, 'switch', '-q', 'feat');
+  assertHalfApplied(repo, 'git rebase origin/main', '.githooks/pre-push');
+  assertHalfApplied(repo, 'git rebase --onto origin/main main~1', '.githooks/pre-push');
+  // A rebase that names a branch first switches to it.
+  inRepo(repo, 'switch', '-q', 'main');
+  assertHalfApplied(repo, 'git rebase main feat', '.githooks/pre-push');
+});
+
+test('gap 3: a rebase replays a branch that changed a read-only path, and is refused', () => {
+  const repo = fixture();
+  branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
+  writeFileSync(join(repo, 'other.txt'), 'other\n');
+  inRepo(repo, 'add', 'other.txt');
+  inRepo(repo, 'commit', '-q', '-m', 'Change another path on main');
+  inRepo(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  inRepo(repo, 'switch', '-q', 'hooks');
+  assertHalfApplied(repo, 'git rebase origin/main', '.githooks/pre-push');
+  // A branch that changed a hook, then changed it back, still rewrites it
+  // twice while the rebase replays it.
+  inRepo(repo, 'switch', '-q', '-c', 'undo', 'hooks~1');
+  inRepo(repo, 'merge', '-q', '--ff-only', 'hooks');
+  writeFileSync(join(repo, '.githooks/pre-push'), '#!/bin/sh\nexit 0\n');
+  inRepo(repo, 'commit', '-q', '-am', 'Change the hook back');
+  assertHalfApplied(repo, 'git rebase origin/main', '.githooks/');
+});
+
+test('gap 3: a switch, checkout or rebase that leaves the read-only paths alone passes', () => {
+  const repo = fixture();
+  pushedBranch(repo, 'feat');
+  assertPasses(repo, 'git switch main');
+  assertPasses(repo, 'git switch feat');
+  assertPasses(repo, 'git switch -c new');
+  assertPasses(repo, 'git checkout -b other');
+  assertPasses(repo, 'git checkout main');
+  assertPasses(repo, 'git checkout main -- feat.txt');
+  assertPasses(repo, 'git checkout -- feat.txt');
+  // main moved in other paths only.
+  inRepo(repo, 'switch', '-q', 'main');
+  writeFileSync(join(repo, 'other.txt'), 'other\n');
+  inRepo(repo, 'add', 'other.txt');
+  inRepo(repo, 'commit', '-q', '-m', 'Change another path on main');
+  inRepo(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  inRepo(repo, 'switch', '-q', 'feat');
+  assertPasses(repo, 'git rebase origin/main');
+  assertPasses(repo, 'git rebase --continue');
+  // A branch that changes .githooks/, already on top of origin/main: the
+  // rebase has nothing to do.
+  const ahead = fixture();
+  inRepo(ahead, 'switch', '-q', '-c', 'hooks');
+  writeFileSync(join(ahead, '.githooks/pre-push'), '#!/bin/sh\necho changed\n');
+  inRepo(ahead, 'commit', '-q', '-am', 'Change the hook');
+  assertPasses(ahead, 'git rebase origin/main');
+  assertPasses(ahead, 'git switch hooks');
+});
+
+test('gap 3: when the guard cannot tell what a switch, checkout or rebase changes, it is refused', () => {
+  const repo = fixture();
+  for (const command of [
+    'git switch no-such-branch',
+    'git checkout -b new no-such-start',
+    'git switch --no-such-option main',
+    'git rebase',
+    'git switch -c new "$START"',
+    'git checkout --pathspec-from-file=list.txt main',
+    'git --work-tree=/tmp switch main',
+  ]) {
+    const r = runCommand(command, repo);
+    assert.equal(r.status, 2, command);
+    assert.match(r.stderr, HALF_UNKNOWN, command);
+    assert.match(r.stderr, /Instead: ask the owner to run/, command);
+  }
+});
+
+test('gap 3: a refused switch gets the owner route only when no other rule refuses the command', () => {
+  const repo = fixture();
+  branchWith(repo, 'hooks', '.githooks/pre-push', '#!/bin/sh\necho changed\n');
+  const r = runCommand('git switch hooks && git push --force origin main', repo);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /force push names no branch/);
+  assert.doesNotMatch(r.stderr, OWNER_ROUTE);
+  assert.match(runCommand('git switch --force hooks', repo).stderr, /throws away uncommitted work/);
 });
