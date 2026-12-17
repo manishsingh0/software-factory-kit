@@ -346,11 +346,13 @@ function gitDir(words, cwd) {
 function gitAt(dir, ...args) {
   const env = { ...process.env };
   for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete env[name];
-  // No lazy fetch from a partial clone's promisor (a network program), and
-  // no replace refs, which could make git read another object for a commit.
+  // No lazy fetch from a partial clone's promisor (a network program). No
+  // replace refs, grafts or commit-graph file, which a sandboxed command can
+  // write and which could change the parents merge-base reads.
   env.GIT_NO_LAZY_FETCH = '1';
   env.GIT_NO_REPLACE_OBJECTS = '1';
-  return spawnSync('git', ['-c', 'core.fsmonitor=false', '-C', dir, ...args], { encoding: 'utf8', env });
+  env.GIT_GRAFT_FILE = '/dev/null';
+  return spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.commitGraph=false', '-C', dir, ...args], { encoding: 'utf8', env });
 }
 
 const insideWorkTree = (dir) => repoState(dir) === 'inside';
@@ -519,8 +521,9 @@ const RUNS_PROGRAM = ['--upload-pack', '--receive-pack', '--exec'];
 
 // A variable set before the command (GIT_SSH_COMMAND=..., PATH=...) and the
 // git options -c, --config-env and --exec-path can name a program too.
-// --git-dir and --work-tree point git at another repo, and so at its config.
-const PROGRAM_GLOBALS = ['-c', '--config-env', '--exec-path', '--git-dir', '--work-tree'];
+// --git-dir, --work-tree and --bare point git at another repo, and so at
+// its config.
+const PROGRAM_GLOBALS = ['-c', '--config-env', '--exec-path', '--git-dir', '--work-tree', '--bare'];
 
 function runsProgram(ex, words) {
   const at = words.findIndex(ex.tool === 'git' ? isGit : isGh);
@@ -559,18 +562,21 @@ function substitutesOrRedirects(text) {
       i += 1;
       continue;
     }
-    // $'...' is ANSI-C quoting, whose escapes could hide a quote from this scan.
-    if (c === '`' || (c === '$' && (text[i + 1] === '(' || (!quote && text[i + 1] === "'")))) return true;
+    // Any $ outside single quotes: $(...) runs a command, $'...' escapes can
+    // hide a quote from this scan, and bash splits an unquoted $name (even
+    // $IFS) into words after this guard reads them.
+    if (c === '`' || c === '$') return true;
     if (quote === '"') {
       if (c === '"') quote = null;
       continue;
     }
     if (c === "'" || c === '"') {
       quote = c;
-    } else if ('{}*?[]()'.includes(c) || (c === '~' && (i === 0 || /[\s=:]/.test(text[i - 1])))) {
-      // The shell expands braces, globs and a leading ~ after this guard
-      // reads the words ({x,--body-file=k} becomes two words), and zsh runs
-      // code in =(...) and in glob qualifiers. A subshell hides the rest.
+    } else if ('{}*?[]()~^#'.includes(c)) {
+      // The shell expands braces, globs and ~ after this guard reads the
+      // words ({x,--body-file=k} becomes two words), zsh's extended glob adds
+      // ^, # and ~, and zsh runs code in =(...) and in glob qualifiers. A
+      // subshell hides the rest. A # comment is refused with them.
       return true;
     } else if (c === '<' || c === '>') {
       const m = REDIRECT.exec(text.slice(i));
@@ -676,28 +682,40 @@ function hooksChangedVerdict(ex, words, cwd) {
 // or to a ref outside refs/heads/, and any text that names .git/refs or
 // packed-refs. A script can still write the ref: this closes the common
 // routes, not every route.
-const BRANCH_WRITES = new Set(['-d', '-D', '--delete', '-m', '-M', '--move', '-c', '-C', '--copy', '-f', '--force', '--set-upstream-to', '-u', '--unset-upstream']);
+// Git accepts short clusters (-rd) and any unique prefix of a long option
+// (--rem, --del), so an option counts when a cluster holds its letter, or
+// when the word is a prefix of its long name.
+const shortHas = (w, letters) => /^-[^-]/.test(w) && [...w.split('=')[0].slice(1)].some((c) => letters.includes(c));
+const longPrefix = (w, names, min = 3) => {
+  const name = w.split('=')[0];
+  return name.startsWith('--') && name.length >= min && names.some((n) => n.startsWith(name));
+};
+const BRANCH_WRITE_LONG = ['--delete', '--move', '--copy', '--force', '--set-upstream-to', '--unset-upstream'];
 
 function writesRefs(words) {
   const git = gitSub(words);
   if (!git) return false;
   const { sub, args } = git;
   if (sub === 'update-ref' || sub === 'replace') return true;
-  if (sub === 'symbolic-ref') return args.some((w) => w === '-d' || w === '--delete') || args.filter((w) => !w.startsWith('-')).length >= 2;
-  if (sub === 'branch' && args.some((w) => w === '-r' || w === '--remotes')) return args.some((w) => BRANCH_WRITES.has(w.split('=')[0]));
+  if (sub === 'symbolic-ref') {
+    return args.some((w) => shortHas(w, 'd') || longPrefix(w, ['--delete'])) || args.filter((w) => !w.startsWith('-')).length >= 2;
+  }
+  if (sub === 'branch' && args.some((w) => shortHas(w, 'r') || longPrefix(w, ['--remotes'], 5))) {
+    return args.some((w) => shortHas(w, 'dDmMcCfu') || longPrefix(w, BRANCH_WRITE_LONG));
+  }
   if (sub !== 'push') return false;
-  let repo = null;
-  const refspecs = [];
+  // As in git, a positional repository wins over --repo.
+  let repoOption = null;
+  const positional = [];
   for (let j = 0; j < args.length; j += 1) {
     const w = args[j];
-    if (w === '--repo') repo = args[(j += 1)] ?? '';
-    else if (w.startsWith('--repo=')) repo = w.slice('--repo='.length);
+    if (w === '--repo') repoOption = args[(j += 1)] ?? '';
+    else if (w.startsWith('--repo=')) repoOption = w.slice('--repo='.length);
     else if (PUSH_VALUE.has(w)) j += 1;
-    else if (!w.startsWith('-')) {
-      if (repo === null) repo = w;
-      else refspecs.push(w);
-    }
+    else if (!w.startsWith('-')) positional.push(w);
   }
+  const repo = positional.length > 0 ? positional[0] : repoOption;
+  const refspecs = positional.slice(1);
   if (repo !== null && repo !== 'origin') return true;
   return refspecs.some((r) => {
     const dest = r.includes(':') ? r.slice(r.lastIndexOf(':') + 1) : r.replace(/^\+/, '');
@@ -776,7 +794,8 @@ function underReview(file, dir) {
 // and pull, outside the sandbox, so git runs the hooks in .githooks/.
 function mergeDeletesBranch(ex) {
   if (ex.tool !== 'gh' || ex.sub !== 'merge') return false;
-  return ex.args.some((w) => w === '--delete-branch' || w.startsWith('--delete-branch=') || (/^-[A-Za-z]+$/.test(w) && w.includes('d')));
+  // pflag also takes -d=true and -md=1.
+  return ex.args.some((w) => w === '--delete-branch' || w.startsWith('--delete-branch=') || (/^-[^-]/.test(w) && w.split('=')[0].includes('d')));
 }
 
 function bodyFileVerdict(ex, dir) {
@@ -902,7 +921,8 @@ const MESSAGES = {
     'Instead: write the body to .review/pr-body.md and pass --body-file .review/pr-body.md.',
   refWrite:
     "this command could move a remote-tracking ref, such as origin/main, that the guard's hooks check measures from: git update-ref, git replace, a symbolic-ref or branch -r that writes, a push to a repo other than origin or to a ref outside refs/heads/, or a path in .git/refs or packed-refs. " +
-    'Instead: let git fetch origin update the remote-tracking refs, and push only branches to origin, for example git push origin <your-branch>.',
+    'Instead: let git fetch origin update the remote-tracking refs, and push only branches to origin, for example git push origin <your-branch>. ' +
+    'To mention such a name in a commit message, write the message to a file and use git commit -F <file>.',
   bareRepo:
     'this command runs outside the sandbox in a bare repository or inside a .git folder, whose config and hooks a sandboxed command can write. Instead: run it from the work tree of the project.',
   mergeDelete:
@@ -914,7 +934,7 @@ const MESSAGES = {
     'git pull runs outside the sandbox, so only a fast-forward of main from origin passes: git pull --ff-only, or git pull --ff-only origin main, with main checked out. ' +
     'Instead: run git switch main, then git pull --ff-only. To bring main into your branch, run git fetch origin, then git rebase origin/main.',
   shellForm:
-    'this command holds a command that runs outside the sandbox (git fetch, pull, push or ls-remote, or gh pr), so it may not use $(...), backticks, $\'...\', <(...), >(...), a here-document, a redirection to a file, a subshell, or an unquoted { } * ? [ ] or leading ~ that the shell would expand. ' +
+    'this command holds a command that runs outside the sandbox (git fetch, pull, push or ls-remote, or gh pr), so it may not use $ outside single quotes, backticks, <(...), >(...), a here-document, a redirection to a file, a subshell, or an unquoted { } * ? [ ] ~ ^ # that the shell would expand. ' +
     'Instead: run each part as its own command, write each value literally, and quote any text that holds those characters. 2>&1, >/dev/null and 2>/dev/null are fine.',
   grep:
     'this recursive grep can read .env files and print their lines. ' +
