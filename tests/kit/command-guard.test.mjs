@@ -221,6 +221,26 @@ const refused = [
   ['gap 3: fetch of two names', 'git fetch origin main feat'],
   ['gap 3: fetch --all', 'git fetch --all'],
   ['gap 3: fetch of a name with a plus', 'git fetch origin +main'],
+  // Fix for review finding R1-cr2: git push runs outside the sandbox, and a
+  // push to another repo runs that repo's receive hooks.
+  ['gap 3: push to the local repo onto origin/main', 'git push . HEAD:refs/remotes/origin/main'],
+  ['gap 3: push to a local bare repo', 'git push /tmp/x.git HEAD'],
+  ['gap 3: push with --repo naming a path', 'git push --repo=/tmp/x.git feat'],
+  ['gap 3: push with --repo and a path as the next word', 'git push --repo /tmp/x.git feat'],
+  ['gap 3: push to a ref outside refs/heads', 'git push origin HEAD:refs/remotes/origin/main'],
+  // Fix for review findings R1-cr1 and R1-B2, in part: commands that move
+  // the reference point of the hooks check.
+  ['gap 3: update-ref of origin/main', 'git update-ref refs/remotes/origin/main HEAD'],
+  ['gap 3: update-ref -d of origin/main', 'git update-ref -d refs/remotes/origin/main'],
+  ['gap 3: symbolic-ref that writes origin/main', 'git symbolic-ref refs/remotes/origin/main refs/heads/evil'],
+  ['gap 3: branch -r -d', 'git branch -r -d origin/main'],
+  ['gap 3: branch --remotes --force', 'git branch --remotes --force origin/main HEAD'],
+  ['gap 3: replace an object', 'git replace 1111111 2222222'],
+  ['gap 3: a write into .git/refs', 'printf x > .git/refs/remotes/origin/main'],
+  ['gap 3: a copy onto packed-refs', 'cp /tmp/x .git/packed-refs'],
+  // Fix for review finding R1-m3: these options point git at another repo.
+  ['gap 1: git --git-dir on an excluded command', 'git --git-dir=/tmp/x/.git push origin feat'],
+  ['gap 1: git --work-tree on an excluded command', 'git --work-tree /tmp fetch origin'],
   // Gap 2: git pull runs only as a fast-forward of main from origin.
   ['gap 2: a merge-commit pull of a local branch', 'git pull --no-ff --no-edit . feat'],
   ['gap 2: a bare pull', 'git pull'],
@@ -310,6 +330,10 @@ const passed = [
   ['gap 1: substitution in a command that runs in the sandbox', 'echo "$(date)" > /tmp/x'],
   ['gap 1: --repo is not --receive-pack', 'git push --repo origin feature-x'],
   ['gap 1: a quoted glob in an excluded command', `git ls-remote origin 'refs/heads/*'`],
+  ['gap 3: push --repo origin', 'git push --repo=origin feature-x'],
+  ['gap 3: symbolic-ref that reads HEAD', 'git symbolic-ref --short HEAD'],
+  ['gap 3: list remote branches', 'git branch -r'],
+  ['gap 3: delete a local branch', 'git branch -d feature-x'],
   ['gap 1: an unquoted glob in a command that runs in the sandbox', 'ls *.md docs/{a,b}.md ~/x'],
 ];
 
@@ -692,6 +716,27 @@ test('gap 3: no merge base with origin/main refuses the command', () => {
   const r = runCommand('git push origin lone', repo);
   assert.equal(r.status, 2);
   assert.match(r.stderr, /no merge base.*Instead: ask the owner to run `git push origin lone` in their own shell/s);
+});
+
+// Fix for review finding R1-M4, in part: a bare repo's config and hooks/
+// are writable from the sandbox, so an excluded git command there is refused.
+test('gap 3: an excluded git command in a bare repo or inside .git/ is refused', () => {
+  const bare = join(TMP, `bare-${(fixtures += 1)}.git`);
+  inRepo(TMP, 'init', '-q', '--bare', bare);
+  for (const command of ['git fetch origin', 'git push origin feat', 'git ls-remote origin main']) {
+    assert.equal(runCommand(command, bare).status, 2, command);
+  }
+  assert.equal(runCommand('git fetch origin', join(fixture(), '.git')).status, 2);
+});
+
+// Fix for review finding R1-m2: a git error is not "outside a work tree".
+test('gap 3: a git error while reading the repo refuses the command', () => {
+  const broken = join(TMP, `broken-${(fixtures += 1)}`);
+  mkdirSync(broken);
+  writeFileSync(join(broken, '.git'), 'nonsense\n');
+  const r = runCommand('git fetch origin', broken);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /Instead: ask the owner to run `git fetch origin` in their own shell/);
 });
 
 test('gap 3: gh pr create needs HEAD pushed', () => {

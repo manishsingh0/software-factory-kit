@@ -25,7 +25,9 @@
 //   9. git fetch, pull, push or ls-remote while .githooks/ differs from
 //      where HEAD left origin/main; a git fetch that names a refspec or a
 //      repository other than origin; gh pr create before HEAD is pushed;
-//      gh pr merge --delete-branch.
+//      gh pr merge --delete-branch; an excluded git command in a bare repo
+//      or inside .git/; a command that could move origin/main
+//      (update-ref, replace, a push to a repo other than origin).
 // It reads the command text only, never a script the command runs, so a
 // committed script may still load .env or set core.hooksPath.
 // Node built-ins only. Exit 2 blocks the call and hands stderr to Claude Code.
@@ -344,13 +346,24 @@ function gitDir(words, cwd) {
 function gitAt(dir, ...args) {
   const env = { ...process.env };
   for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete env[name];
+  // No lazy fetch from a partial clone's promisor (a network program), and
+  // no replace refs, which could make git read another object for a commit.
+  env.GIT_NO_LAZY_FETCH = '1';
+  env.GIT_NO_REPLACE_OBJECTS = '1';
   return spawnSync('git', ['-c', 'core.fsmonitor=false', '-C', dir, ...args], { encoding: 'utf8', env });
 }
 
-const insideWorkTree = (dir) => {
-  const r = gitAt(dir, 'rev-parse', '--is-inside-work-tree');
-  return r.status === 0 && r.stdout.trim() === 'true';
-};
+const insideWorkTree = (dir) => repoState(dir) === 'inside';
+
+// 'inside' a work tree, 'git-dir' (a bare repo, or inside .git/),
+// 'outside' any repo, or 'error' for any other git failure.
+function repoState(dir) {
+  const r = gitAt(dir, 'rev-parse', '--is-inside-work-tree', '--is-bare-repository', '--is-inside-git-dir');
+  if (r.status !== 0) return /not a git repository/.test(r.stderr ?? '') ? 'outside' : 'error';
+  const [work, bare, gitDir] = r.stdout.trim().split('\n');
+  if (bare === 'true' || gitDir === 'true') return 'git-dir';
+  return work === 'true' ? 'inside' : 'error';
+}
 
 function hooksVerdict(words, cwd) {
   const git = gitSub(words);
@@ -506,7 +519,8 @@ const RUNS_PROGRAM = ['--upload-pack', '--receive-pack', '--exec'];
 
 // A variable set before the command (GIT_SSH_COMMAND=..., PATH=...) and the
 // git options -c, --config-env and --exec-path can name a program too.
-const PROGRAM_GLOBALS = ['-c', '--config-env', '--exec-path'];
+// --git-dir and --work-tree point git at another repo, and so at its config.
+const PROGRAM_GLOBALS = ['-c', '--config-env', '--exec-path', '--git-dir', '--work-tree'];
 
 function runsProgram(ex, words) {
   const at = words.findIndex(ex.tool === 'git' ? isGit : isGh);
@@ -632,7 +646,10 @@ function hooksChangedVerdict(ex, words, cwd) {
   if (ex.tool !== 'git') return null;
   const dir = gitDir(words, cwd);
   if (dir === null) return 'hooksUnknown';
-  if (!insideWorkTree(dir)) return null;
+  const state = repoState(dir);
+  if (state === 'outside') return null;
+  if (state === 'git-dir') return 'bareRepo';
+  if (state === 'error') return 'hooksBase';
   try {
     const run = (...args) => {
       const r = gitAt(dir, ...args);
@@ -651,6 +668,44 @@ function hooksChangedVerdict(ex, words, cwd) {
     return 'hooksBase';
   }
 }
+
+// Class 9. The hooks check measures from refs/remotes/origin/main, a local
+// ref. These commands could move it, or make git read another object for
+// it, so they are refused: git update-ref, git replace, a git symbolic-ref
+// that writes, a git branch -r that writes, a push to any repo but origin
+// or to a ref outside refs/heads/, and any text that names .git/refs or
+// packed-refs. A script can still write the ref: this closes the common
+// routes, not every route.
+const BRANCH_WRITES = new Set(['-d', '-D', '--delete', '-m', '-M', '--move', '-c', '-C', '--copy', '-f', '--force', '--set-upstream-to', '-u', '--unset-upstream']);
+
+function writesRefs(words) {
+  const git = gitSub(words);
+  if (!git) return false;
+  const { sub, args } = git;
+  if (sub === 'update-ref' || sub === 'replace') return true;
+  if (sub === 'symbolic-ref') return args.some((w) => w === '-d' || w === '--delete') || args.filter((w) => !w.startsWith('-')).length >= 2;
+  if (sub === 'branch' && args.some((w) => w === '-r' || w === '--remotes')) return args.some((w) => BRANCH_WRITES.has(w.split('=')[0]));
+  if (sub !== 'push') return false;
+  let repo = null;
+  const refspecs = [];
+  for (let j = 0; j < args.length; j += 1) {
+    const w = args[j];
+    if (w === '--repo') repo = args[(j += 1)] ?? '';
+    else if (w.startsWith('--repo=')) repo = w.slice('--repo='.length);
+    else if (PUSH_VALUE.has(w)) j += 1;
+    else if (!w.startsWith('-')) {
+      if (repo === null) repo = w;
+      else refspecs.push(w);
+    }
+  }
+  if (repo !== null && repo !== 'origin') return true;
+  return refspecs.some((r) => {
+    const dest = r.includes(':') ? r.slice(r.lastIndexOf(':') + 1) : r.replace(/^\+/, '');
+    return dest.startsWith('refs/') && !dest.startsWith('refs/heads/');
+  });
+}
+
+const NAMES_REF_STORE = /\.git\/refs\b|packed-refs/;
 
 // Class 9. gh pr create pushes the branch itself when origin lacks HEAD,
 // outside the sandbox and out of this guard's sight. So it runs only when
@@ -751,6 +806,7 @@ function gitVerdict(text, agentType, cwd, depth = 0) {
     const body = ex && bodyFileVerdict(ex, dir);
     if (body) return body;
     if (ex && mergeDeletesBranch(ex)) return 'mergeDelete';
+    if (writesRefs(words)) return 'refWrite';
     const fetch = ex && fetchVerdict(ex);
     if (fetch) return fetch;
     const unpushed = ex && prUnpushedVerdict(ex, dir);
@@ -844,6 +900,11 @@ const MESSAGES = {
   bodyFile:
     "gh pr create and gh pr edit post a body file to GitHub from outside the sandbox, so the file must be a regular file under this repository's .review/ folder: no symlink, no -, no path outside it. " +
     'Instead: write the body to .review/pr-body.md and pass --body-file .review/pr-body.md.',
+  refWrite:
+    "this command could move a remote-tracking ref, such as origin/main, that the guard's hooks check measures from: git update-ref, git replace, a symbolic-ref or branch -r that writes, a push to a repo other than origin or to a ref outside refs/heads/, or a path in .git/refs or packed-refs. " +
+    'Instead: let git fetch origin update the remote-tracking refs, and push only branches to origin, for example git push origin <your-branch>.',
+  bareRepo:
+    'this command runs outside the sandbox in a bare repository or inside a .git folder, whose config and hooks a sandboxed command can write. Instead: run it from the work tree of the project.',
   mergeDelete:
     'gh pr merge --delete-branch (-d) checks out the base branch and pulls outside the sandbox, so git would run the hooks in .githooks/. ' +
     'Instead: merge with gh pr merge <number> --merge, then run git switch main and git pull --ff-only.',
@@ -863,6 +924,7 @@ const MESSAGES = {
 export function verdict(command, agentType, cwd = process.cwd()) {
   if (namesEnvFile(command)) return 'env';
   if (namesKeyFile(command)) return 'key';
+  if (NAMES_REF_STORE.test(command)) return 'refWrite';
   return gitVerdict(command, agentType, cwd);
 }
 
