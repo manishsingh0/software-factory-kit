@@ -973,11 +973,9 @@ function replayTouches(top, range) {
   return null;
 }
 
-function firstDifference(top, a, b) {
-  const x = readOnlyEntries(top, a);
-  const y = readOnlyEntries(top, b);
-  return [...new Set([...x.keys(), ...y.keys()])].sort().find((k) => x.get(k) !== y.get(k)) ?? null;
-}
+const firstDiff = (x, y) => [...new Set([...x.keys(), ...y.keys()])].sort().find((k) => x.get(k) !== y.get(k)) ?? null;
+
+const firstDifference = (top, a, b) => firstDiff(readOnlyEntries(top, a), readOnlyEntries(top, b));
 
 const commitOf = (top, name) => {
   const r = gitAt(top, 'rev-parse', '--verify', '--quiet', `${name}^{commit}`);
@@ -1058,11 +1056,150 @@ const mayResume = (args) =>
     return name.length >= 3 && name.startsWith('--') && REBASE_RESUMES.some((a) => a.startsWith(name));
   });
 
-// git takes a resume only as the one word after git rebase.
-function resumeChange(args) {
-  const p = need(parseOptions(args, REBASE_OPTIONS));
-  if (args.length !== 1 || !REBASE_RESUMES.some((a) => p.options.has(a))) throw new Unsure();
+// A sandboxed resume cannot write a read-only path either: git stops
+// half-way, and with an edited todo list it finishes without the branch's
+// change. So the guard reads the saved state, only ever to refuse: never
+// to let a command through or to send one to the owner. Each value it
+// reads must be a full object ID, and no value reaches git as an option
+// or a path. Forged state that parses gains nothing: in the sandbox, the
+// resume it drives can do nothing another sandboxed command cannot.
+const FULL_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const STATE_MAX = 16 * 1024 * 1024;
+
+// The folder of the rebase under way, or null when none is.
+function rebaseFolder(top) {
+  const found = [];
+  for (const name of ['rebase-merge', 'rebase-apply']) {
+    const r = gitAt(top, 'rev-parse', '--git-path', name);
+    if (r.status !== 0) throw new Unsure();
+    const path = resolve(top, r.stdout.trim());
+    let st;
+    try {
+      st = lstatSync(path);
+    } catch (error) {
+      if (error.code === 'ENOENT') continue;
+      throw new Unsure();
+    }
+    if (!st.isDirectory()) throw new Unsure();
+    found.push({ name, path });
+  }
+  if (found.length > 1) throw new Unsure();
+  return found[0] ?? null;
+}
+
+// A state file's text. A link, a pipe or a file past STATE_MAX makes the
+// guard unsure; reading a pipe would hang it.
+function stateText(folder, name, optional = false) {
+  const path = join(folder.path, name);
+  let st;
+  try {
+    st = lstatSync(path);
+  } catch (error) {
+    if (optional && error.code === 'ENOENT') return null;
+    throw new Unsure();
+  }
+  if (!st.isFile() || st.size > STATE_MAX) throw new Unsure();
+  return readFileSync(path, 'utf8');
+}
+
+// A word that must be the full ID of a commit.
+function commitId(top, word) {
+  if (!FULL_ID.test(word ?? '') || commitOf(top, word) !== word) throw new Unsure();
+  return word;
+}
+
+// A state file that holds one commit ID, such as orig-head or onto.
+function stateId(top, folder, name, optional = false) {
+  const text = stateText(folder, name, optional);
+  if (text === null) return null;
+  return commitId(top, text.endsWith('\n') ? text.slice(0, -1) : text);
+}
+
+// The first read-only path a commit changes from its parent.
+function commitTouches(top, id) {
+  const r = gitAt(top, 'rev-list', '--parents', '-n', '1', id);
+  if (r.status !== 0) throw new Unsure();
+  const ids = r.stdout.trim().split(' ');
+  if (ids[0] !== id || ids.length > 2) throw new Unsure();
+  return firstDifference(top, ids[1] ?? EMPTY_TREE, id);
+}
+
+// The read-only entries of the index; a conflict counts as "unmerged".
+function indexEntries(top) {
+  const r = gitAt(top, 'ls-files', '--stage', '-z', '--', ...READ_ONLY.map((p) => `:(icase)${p}`));
+  if (r.status !== 0) throw new Unsure();
+  const out = new Map();
+  for (const line of r.stdout.split('\0').filter(Boolean)) {
+    const tab = line.indexOf('\t');
+    const [mode, id, stage] = line.slice(0, tab).split(' ');
+    const path = line.slice(tab + 1);
+    if (underReadOnly(path)) out.set(path, stage === '0' ? `${mode} ${id}` : 'unmerged');
+  }
+  return out;
+}
+
+// The todo commands that apply a commit, and those that apply none. Any
+// other line (exec, label, reset, merge, update-ref) makes the guard
+// unsure.
+const TODO_PICKS = new Set(['pick', 'p', 'reword', 'r', 'edit', 'e', 'squash', 's', 'fixup', 'f']);
+const TODO_DROPS = new Set(['drop', 'd']);
+const TODO_NONE = new Set(['break', 'b', 'noop']);
+
+// The first read-only path a commit left in the todo list changes.
+function todoTouches(top, text) {
+  for (const line of text.split('\n')) {
+    const words = line.trim().split(/\s+/);
+    const command = words[0];
+    if (command === '' || command.startsWith('#') || TODO_NONE.has(command)) continue;
+    if (!TODO_PICKS.has(command) && !TODO_DROPS.has(command)) throw new Unsure();
+    const at = (command === 'fixup' || command === 'f') && /^-[Cc]$/.test(words[1] ?? '') ? 2 : 1;
+    const id = commitId(top, words[at]);
+    const path = TODO_PICKS.has(command) ? commitTouches(top, id) : null;
+    if (path) return path;
+  }
   return null;
+}
+
+// A read-only path the branch changed, whose change the rebase would end
+// without. last holds the read-only entries the rebase ends with.
+function droppedPath(top, onto, origHead, last) {
+  const base = readOnlyEntries(top, need(mergeBase(top, onto, origHead)));
+  const ours = readOnlyEntries(top, onto);
+  const theirs = readOnlyEntries(top, origHead);
+  for (const path of [...new Set([...base.keys(), ...theirs.keys()])].sort()) {
+    if (theirs.get(path) === base.get(path)) continue;
+    // Both sides changed it, each its own way: git would merge it, which
+    // the guard does not model.
+    if (ours.get(path) !== base.get(path) && ours.get(path) !== theirs.get(path)) throw new Unsure();
+    if (last.get(path) !== theirs.get(path)) return path;
+  }
+  return null;
+}
+
+// The read-only path that git rebase --continue, --skip or --abort would
+// write, or end the rebase without. git takes a resume only as the one
+// word after git rebase.
+function resumeChange(top, head, args) {
+  const p = need(parseOptions(args, REBASE_OPTIONS));
+  const action = REBASE_RESUMES.find((a) => p.options.has(a));
+  if (args.length !== 1 || !action) throw new Unsure();
+  const folder = rebaseFolder(top);
+  // With no rebase under way, git only prints an error.
+  if (folder === null) return null;
+  const tip = need(head === EMPTY_TREE ? null : head);
+  const origHead = stateId(top, folder, 'orig-head');
+  const onto = stateId(top, folder, 'onto');
+  // --abort puts back the branch tip, in the index and the tree.
+  if (action === '--abort') return firstDifference(top, tip, origHead) ?? firstDiff(indexEntries(top), readOnlyEntries(top, origHead));
+  // --skip first puts the index and the tree back to HEAD.
+  const skipped = action === '--skip' ? firstDiff(indexEntries(top), readOnlyEntries(top, tip)) : null;
+  if (skipped) return skipped;
+  const replayed = replayTouches(top, [origHead, `^${onto}`]);
+  if (!replayed) return null;
+  // --apply saves numbered patches, not a todo list, and the guard reads no
+  // count: it cannot tell which commits remain.
+  if (folder.name === 'rebase-apply') return replayed;
+  return todoTouches(top, stateText(folder, 'git-rebase-todo')) ?? droppedPath(top, onto, origHead, action === '--skip' ? readOnlyEntries(top, tip) : indexEntries(top));
 }
 
 function rebaseChange(top, head, args) {
@@ -1153,9 +1290,12 @@ function halfApplyVerdict(words, cwd, alone) {
     const top = gitAt(dir, 'rev-parse', '--show-toplevel');
     if (top.status !== 0) return unsure;
     const root = top.stdout.trim();
-    if (resume) return resumeChange(git.args);
     // An unborn HEAD has an empty tree.
     const head = commitOf(root, 'HEAD') ?? (gitAt(root, 'symbolic-ref', '--quiet', 'HEAD').status === 0 ? EMPTY_TREE : null);
+    if (resume) {
+      const path = resumeChange(root, head, git.args);
+      return path ? `resumeReadOnly:${path}` : null;
+    }
     const change =
       git.sub === 'switch' ? switchChange(root, need(head), git.args)
         : git.sub === 'checkout' ? checkoutChange(root, need(head), git.args, dir)
@@ -1317,6 +1457,10 @@ const MESSAGES = {
   halfApplyUnsure: (command) =>
     'the guard cannot tell whether this command would change a path the sandbox keeps read-only (`.githooks/`, `.claude/settings.json`, `.claude/hooks/`, `.claude/agents/` and others), so git could half-apply it: a git call failed, a name did not resolve, or an option is unknown to the guard.' +
     `Instead: ask the owner to run \`${command}\` in their own shell.`,
+  resumeReadOnly: (command, path) =>
+    `\`${command}\` would change \`${path}\`, or end the rebase without the branch's change to it. ` +
+    'The sandbox keeps that path read-only, so git would stop half-way, or exit 0 with the change left out. A resume runs only in the sandbox, never in the owner\'s shell. ' +
+    RESUME_WAY_OUT,
   resumeUnsure: (command) =>
     `the guard cannot tell whether \`${command}\` would change a path the sandbox keeps read-only (\`.githooks/\`, \`.claude/settings.json\`, \`.claude/hooks/\`, \`.claude/agents/\` and others): ` +
     'a git call failed, an option is unknown to the guard, or the saved rebase state is not as git writes it. A resume runs only in the sandbox, never in the owner\'s shell. ' +

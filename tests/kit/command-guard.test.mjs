@@ -1359,6 +1359,99 @@ test('each check on the form of a switch, checkout or rebase still applies to a 
   assertRefusedNotOwner(repo, shells, DEEP_NESTING);
 });
 
+// A sandboxed resume cannot write a path the sandbox keeps read-only: git
+// stops half-way, or with an edited todo finishes and leaves the change
+// out. So the guard reads the saved state, only to refuse, and names the
+// way out: --quit, then a checkout the guard checks.
+function assertResumeReadOnly(repo, command, path) {
+  const r = runCommand(command, repo);
+  assert.equal(r.status, 2, `${command}: ${r.stderr}`);
+  assert.ok(r.stderr.includes(`\`${command}\` would change \`${path}\`, or end the rebase without the branch's change to it.`), `${command}: ${r.stderr}`);
+  assert.match(r.stderr, /Instead: run `git rebase --quit`\..*Then run `git checkout -f <branch>`/s, command);
+  assert.doesNotMatch(r.stderr, OWNER_ROUTE, command);
+}
+
+test('a resume that would apply a commit changing a read-only path is refused, with the way out', () => {
+  for (const backend of ['--merge', '--apply']) {
+    const repo = stoppedRebase(backend, { hook: 'after' });
+    const path = backend === '--merge' ? '.githooks/pre-push' : '.githooks/';
+    assertResumeReadOnly(repo, 'git rebase --continue', path);
+    assertResumeReadOnly(repo, 'git rebase --skip', path);
+    // --abort puts back the branch tip, which holds the hook change.
+    assertResumeReadOnly(repo, 'git rebase --abort', '.githooks/pre-push');
+    assertPasses(repo, 'git rebase --quit');
+  }
+});
+
+test('a resume after the rebase already wrote the read-only change continues, skips or aborts', () => {
+  for (const action of ['--continue', '--skip', '--abort']) {
+    assertPasses(stoppedRebase('--merge', { hook: 'before' }), `git rebase ${action}`);
+  }
+  // --apply keeps numbered patches, not a todo list, so the guard cannot
+  // tell which commits remain: it refuses when any commit changes one.
+  assertResumeReadOnly(stoppedRebase('--apply', { hook: 'before' }), 'git rebase --continue', '.githooks/');
+});
+
+test('a resume that would end the rebase without the branch change to a read-only path is refused', () => {
+  const repo = stoppedRebase('--merge', { hook: 'after' });
+  // A sandboxed command drops the hook commit from the todo list.
+  const todo = join(repo, '.git/rebase-merge/git-rebase-todo');
+  const lines = readFileSync(todo, 'utf8').split('\n');
+  assert.ok(lines.some((l) => l.includes('Change the hook on feat')));
+  writeFileSync(todo, lines.filter((l) => !l.includes('Change the hook on feat')).join('\n'));
+  assertResumeReadOnly(repo, 'git rebase --continue', '.githooks/pre-push');
+  assertResumeReadOnly(repo, 'git rebase --skip', '.githooks/pre-push');
+});
+
+test('a resume after a stop in a commit that changed a read-only path continues, and refuses to skip it', () => {
+  const repo = fixture();
+  inRepo(repo, 'switch', '-q', '-c', 'feat');
+  writeFileSync(join(repo, 'clash.txt'), 'feat\n');
+  writeFileSync(join(repo, '.githooks/pre-push'), '#!/bin/sh\necho feat\n');
+  inRepo(repo, 'add', 'clash.txt', '.githooks/pre-push');
+  inRepo(repo, 'commit', '-q', '-m', 'Add clash and change the hook on feat');
+  inRepo(repo, 'switch', '-q', 'main');
+  writeFileSync(join(repo, 'clash.txt'), 'main\n');
+  inRepo(repo, 'add', 'clash.txt');
+  inRepo(repo, 'commit', '-q', '-m', 'Add clash on main');
+  inRepo(repo, 'switch', '-q', 'feat');
+  assert.notEqual(spawnSync('git', ['rebase', 'main'], { cwd: repo, env: fixtureEnv }).status, 0);
+  writeFileSync(join(repo, 'clash.txt'), 'both\n');
+  inRepo(repo, 'add', 'clash.txt');
+  // --continue commits the index, which holds the hook change already.
+  assertPasses(repo, 'git rebase --continue');
+  // --skip would put the hook back to HEAD.
+  assertResumeReadOnly(repo, 'git rebase --skip', '.githooks/pre-push');
+});
+
+test('a resume whose saved state is not as git writes it is refused, not sent to the owner', () => {
+  const cases = [
+    ['an abbreviated ID in orig-head', (state) => writeFileSync(join(state, 'orig-head'), `${readFileSync(join(state, 'orig-head'), 'utf8').slice(0, 7)}\n`)],
+    ['an ID that names no commit', (state) => writeFileSync(join(state, 'onto'), `${'0'.repeat(40)}\n`)],
+    ['orig-head as a symlink', (state) => {
+      const id = readFileSync(join(state, 'orig-head'), 'utf8');
+      writeFileSync(join(state, 'orig-head-target'), id);
+      rmSync(join(state, 'orig-head'));
+      symlinkSync('orig-head-target', join(state, 'orig-head'));
+    }],
+    ['a todo line with an abbreviated ID', (state) => {
+      const todo = join(state, 'git-rebase-todo');
+      writeFileSync(todo, readFileSync(todo, 'utf8').replace(/^pick ([0-9a-f]{7})[0-9a-f]+/m, 'pick $1'));
+    }],
+    ['a todo exec line', (state) => writeFileSync(join(state, 'git-rebase-todo'), 'exec true\n')],
+    ['both state folders', (state) => mkdirSync(join(state, '../rebase-apply'))],
+  ];
+  for (const [name, plant] of cases) {
+    const repo = stoppedRebase('--merge', { hook: 'after' });
+    plant(join(repo, '.git/rebase-merge'));
+    for (const action of ['--continue', '--skip', '--abort']) {
+      const r = runCommand(`git rebase ${action}`, repo);
+      assert.equal(r.status, 2, `${name} ${action}: ${r.stderr}`);
+      assert.doesNotMatch(r.stderr, OWNER_ROUTE, `${name} ${action}`);
+    }
+  }
+});
+
 // The cases below change rebase state as a sandboxed command could, then
 // resume. GIT_EDITOR=true keeps --continue from waiting on an editor.
 function resumeRebase(repo, action) {
@@ -1416,17 +1509,16 @@ test('a rebase applies the stash named in an autostash file when it continues, s
 });
 
 test('gap 3: text planted in a rebase state folder never reaches the guard', () => {
-  // orig-head is HEAD itself, so the tree compare finds no difference, and
-  // onto holds an option that would make git write a file.
+  // onto holds an option that would make git write a file. The guard reads
+  // only full object IDs from saved state, so it refuses, and git never
+  // gets the text.
   const repo = fixture();
   const head = inRepo(repo, 'rev-parse', 'HEAD');
   const out = mkdtempSync(join(TMP, 'planted-'));
   mkdirSync(join(repo, '.git/rebase-merge'));
   writeFileSync(join(repo, '.git/rebase-merge/orig-head'), `${head}\n`);
   writeFileSync(join(repo, '.git/rebase-merge/onto'), `--output=${join(out, 'probe')}\n`);
-  for (const action of ['--continue', '--skip', '--abort']) {
-    assert.doesNotMatch(runCommand(`git rebase ${action}`, repo).stderr, OWNER_ROUTE, action);
-  }
+  for (const action of ['--continue', '--skip', '--abort']) assertResumeUnsure(repo, `git rebase ${action}`);
   // git would name the file probe..<sha>, so any file counts.
   assert.deepEqual(readdirSync(out), []);
 });
