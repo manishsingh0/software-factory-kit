@@ -75,7 +75,7 @@ Steps:
 1. Create your repository from the template, or use GitHub's "Use this template" button:
    `gh repo create <your-repo> --template manishsingh0/software-factory-kit --private --clone`
 2. `cd <your-repo> && sh scripts/setup.sh`. It switches on the git hooks and checks your tools.
-3. Fill in [docs/project.md](docs/project.md) and replace the title of this README. Keep the folder map's links: the kit's own tests check those to the git hooks, rulesets and `scripts/protect-main.sh`. Commit and push both: `git add -A && git commit -m "Describe the project" && git push`.
+3. Fill in [docs/project.md](docs/project.md) and replace the title of this README. Keep the folder map's links: the kit's own tests check the ones to the git hooks, rulesets and `scripts/protect-main.sh`. Commit and push both: `git add -A && git commit -m "Describe the project" && git push`.
 4. Keep [LICENSE](LICENSE): it holds the kit's copyright and permission notice. If you want your own code under another licence, put that in a separate file.
 5. Start the lead: `claude --agent lead`. Use one session per change.
 6. Send a first message like this: "Run plan item 1, bootstrap, for a [one-line description of your app]."
