@@ -184,6 +184,7 @@ At a stop, the lead writes the state in docs/decisions.md. It asks on one questi
 5. Asking the owner: plain words, at most 4 questions per screen, 2 to 4 options each. The recommended option comes first. Each option states its trade-off in one sentence.
 6. "Are you sure?" means re-examine from scratch. Reverse only when wrong, and say "That was wrong. Here is why." Disagreement alone is not new evidence.
 7. Writing. Use one term per concept, as docs/glossary.md defines it. Keep sentences under 20 words in specs, briefs and procedures. Write steps as numbered lists. Use exact numbers. Use no em dash, no "and/or" and no "etc.".
+8. Write file content with the Write or Edit tool, never with a shell here-document. The command guard reads here-document text as shell words. So text that mentions git or a `.env` file can get the Bash call refused. Redirecting a command's output to a file stays allowed, such as the diff file in section 5 step 7.
 
 ## 12. Change log
 
