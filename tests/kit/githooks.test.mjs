@@ -206,6 +206,140 @@ test('the same code pushed to a feature branch passes', { skip: SKIP }, () => {
   assert.equal(r.status, 0, r.stderr);
 });
 
+// git rebase --continue commits with no pre-commit or commit-msg hook, and
+// so do the commits it replays, git commit-tree, cherry-pick and a rebase
+// start. So pre-push checks each commit a push sends that origin/main
+// lacks. commitWithout builds such a commit on HEAD, in a temporary index,
+// and returns its ID; the cases push it to a branch of its own. Each ID in
+// also is one more parent, which makes the commit a merge.
+function commitWithout(files, message, also = []) {
+  const index = join(repo, '.review', `index-${randomBytes(4).toString('hex')}`);
+  const run = (args, input) => {
+    const r = spawnSync('git', args, { cwd: repo, env: { ...env, GIT_INDEX_FILE: index }, input, encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  try {
+    run(['read-tree', 'HEAD']);
+    for (const [path, text] of Object.entries(files)) {
+      const blob = run(['hash-object', '-w', '--stdin'], text);
+      run(['update-index', '--add', '--cacheinfo', `100644,${blob},${path}`]);
+    }
+    return run(['commit-tree', run(['write-tree']), '-p', 'HEAD', ...also.flatMap((p) => ['-p', p]), '-m', message]);
+  } finally {
+    rmSync(index, { force: true });
+  }
+}
+
+test('a pushed commit that no commit hook checked is refused when its message fails commit-msg', { skip: SKIP }, () => {
+  for (const [n, message] of [`Update a\n\n${aiLines[0]}`, 'B'.repeat(61)].entries()) {
+    const commit = commitWithout({ [`docs/unhooked-${n}.md`]: 'unhooked\n' }, message);
+    const r = git('push', '-q', 'origin', `${commit}:refs/heads/unhooked-msg-${n}`);
+    assert.notEqual(r.status, 0, message);
+    assert.match(r.stderr, /commit-msg: /, message);
+    assert.match(r.stderr, new RegExp(`pre-push: commit ${commit.slice(0, 12)} fails the commit-msg check`), message);
+  }
+});
+
+test('a pushed commit that no commit hook checked is refused when it holds a secret, and the output holds no secret', { skip: SKIP }, () => {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  const fake = ['gh', 'p_'].join('') + [...randomBytes(36)].map((b) => alphabet[b % alphabet.length]).join('');
+  const commit = commitWithout({ 'src/unhooked.js': `export const token = '${fake}';\n` }, 'Add an unhooked module');
+  const r = git('push', '-q', 'origin', `${commit}:refs/heads/unhooked-secret`);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /pre-push: the secret scan of the commits this push sends failed/);
+  assert.equal((r.stdout + r.stderr).includes(fake), false);
+});
+
+// git log -p shows no diff for a merge unless told to, so a secret that a
+// merge adds in its own tree needs the scan to read merges too.
+test('a pushed merge that adds a secret of its own is refused', { skip: SKIP }, () => {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  const fake = ['gh', 'p_'].join('') + [...randomBytes(36)].map((b) => alphabet[b % alphabet.length]).join('');
+  const side = commitWithout({ 'docs/side.md': '# Side\n' }, 'Add side notes');
+  const merge = commitWithout({ 'docs/side.md': '# Side\n', 'src/merged.js': `export const token = '${fake}';\n` }, 'Merge side notes', [side]);
+  const r = git('push', '-q', 'origin', `${merge}:refs/heads/unhooked-merge`);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /pre-push: the secret scan of the commits this push sends failed/);
+  assert.equal((r.stdout + r.stderr).includes(fake), false);
+});
+
+// git push runs outside the sandbox, and the repo config can name a
+// textconv driver, a program that git log -p runs.
+test('the push-time secret scan runs no textconv program from the repo config', { skip: SKIP }, () => {
+  const marker = join(repo, '.review', 'textconv-ran');
+  const attributes = join(repo, '.git/info/attributes');
+  mkdirSync(join(repo, '.git/info'), { recursive: true });
+  writeFileSync(attributes, '*.md diff=probe\n');
+  assert.equal(git('config', 'diff.probe.textconv', `touch '${marker}'; cat`).status, 0);
+  try {
+    const commit = commitWithout({ 'docs/textconv.md': '# Textconv\n' }, 'Add textconv notes');
+    const r = git('push', '-q', 'origin', `${commit}:refs/heads/unhooked-textconv`);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(existsSync(marker), false, 'the textconv program ran');
+  } finally {
+    rmSync(attributes, { force: true });
+    git('config', '--unset', 'diff.probe.textconv');
+  }
+});
+
+// With no origin/main there is nothing to measure from, as on a first
+// publish of a repo with older history, so the commit checks do not run.
+test('with no origin/main, a push to a new branch skips the commit checks and says so; a later push measures from the branch', { skip: SKIP }, () => {
+  const saved = git('rev-parse', 'refs/remotes/origin/main').stdout.trim();
+  assert.equal(git('update-ref', '-d', 'refs/remotes/origin/main').status, 0);
+  try {
+    const commit = commitWithout({ 'docs/old.md': '# Old\n' }, 'B'.repeat(61));
+    const r = git('push', '-q', 'origin', `${commit}:refs/heads/older-history`);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /pre-push: no origin\/main and no remote branch to measure from, so the commit checks did not run/);
+    // Once the remote branch exists, the checks measure from it.
+    const index = join(repo, '.review', 'index-older');
+    const ienv = { ...env, GIT_INDEX_FILE: index };
+    const run = (args, input) => spawnSync('git', args, { cwd: repo, env: ienv, input, encoding: 'utf8' }).stdout.trim();
+    run(['read-tree', commit]);
+    run(['update-index', '--add', '--cacheinfo', `100644,${run(['hash-object', '-w', '--stdin'], 'newer\n')},docs/newer.md`]);
+    const next = run(['commit-tree', run(['write-tree']), '-p', commit, '-m', `Add newer notes\n\n${aiLines[0]}`]);
+    rmSync(index, { force: true });
+    const again = git('push', '-q', 'origin', `${next}:refs/heads/older-history`);
+    assert.notEqual(again.status, 0);
+    assert.match(again.stderr, new RegExp(`pre-push: commit ${next.slice(0, 12)} fails the commit-msg check`));
+  } finally {
+    assert.equal(git('update-ref', 'refs/remotes/origin/main', saved).status, 0);
+  }
+});
+
+test('a pushed commit that no commit hook checked is refused when it adds a numbered copy', { skip: SKIP }, () => {
+  const commit = commitWithout({ 'docs/index 2.md': '# Copy\n' }, 'Add an unhooked copy');
+  const r = git('push', '-q', 'origin', `${commit}:refs/heads/unhooked-copy`);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /pre-push: a commit this push sends adds a path that looks like a numbered copy/);
+  assert.match(r.stderr, /docs\/index 2\.md/);
+});
+
+test('a commit that git rebase --continue wrote with a planted message is refused at push', { skip: SKIP }, () => {
+  const upstream = commitWithout({ 'docs/resume.md': 'upstream\n' }, 'Add resume notes upstream');
+  const feat = commitWithout({ 'docs/resume.md': 'feat\n', 'src/resume.js': 'export const resume = 1;\n' }, 'Add resume notes on feat');
+  setCheck(0);
+  assert.equal(git('branch', 'resume-feat', feat).status, 0);
+  assert.equal(git('switch', '-q', 'resume-feat').status, 0);
+  try {
+    assert.notEqual(git('rebase', upstream).status, 0, 'the rebase stops on a conflict');
+    write('docs/resume.md', 'both\n');
+    assert.equal(git('add', 'docs/resume.md').status, 0);
+    writeFileSync(join(repo, '.git/rebase-merge/message'), `Add resume notes\n\n${aiLines[2]}\n`);
+    const resumed = spawnSync('git', ['rebase', '--continue'], { cwd: repo, env: { ...env, GIT_EDITOR: 'true' }, encoding: 'utf8' });
+    assert.equal(resumed.status, 0, resumed.stderr);
+    assert.equal(checkRan(), false, 'no commit hook ran');
+    const r = git('push', '-q', 'origin', 'resume-feat');
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /AI attribution line/);
+  } finally {
+    git('switch', '-q', 'main');
+    git('branch', '-D', 'resume-feat');
+  }
+});
+
 // The command guard lets git pull run only as a fast-forward of main, so
 // the advice must use commands that pass: fetch, then rebase.
 test('gap 2: a push to main behind the remote names fetch and rebase, not pull', { skip: SKIP }, () => {

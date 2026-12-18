@@ -32,9 +32,11 @@
 //      change a path the sandbox keeps read-only, such as .githooks/ or
 //      .claude/hooks/, so git would half-apply it; a switch, checkout or
 //      rebase that does not run alone, with literal words, as git's first
-//      word; git rebase --continue, --skip or --abort in a work tree, since
-//      the guard does not read their saved state; and a command string
-//      nested more than 3 levels deep, past what the guard reads.
+//      word; git rebase --continue, --skip or --abort that would write a
+//      read-only path, end the rebase without the branch's change to one,
+//      or apply an autostash that changes one, or whose saved state the
+//      guard cannot read; and a command string nested more than 3 levels
+//      deep, past what the guard reads. A resume is never sent to the owner.
 // Classes 9 and 10 send some commands to the owner. That route comes last,
 // after every other check has passed, and only for one plain git command.
 // It reads the command text only, never a script the command runs, so a
@@ -43,7 +45,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -973,11 +975,9 @@ function replayTouches(top, range) {
   return null;
 }
 
-function firstDifference(top, a, b) {
-  const x = readOnlyEntries(top, a);
-  const y = readOnlyEntries(top, b);
-  return [...new Set([...x.keys(), ...y.keys()])].sort().find((k) => x.get(k) !== y.get(k)) ?? null;
-}
+const firstDiff = (x, y) => [...new Set([...x.keys(), ...y.keys()])].sort().find((k) => x.get(k) !== y.get(k)) ?? null;
+
+const firstDifference = (top, a, b) => firstDiff(readOnlyEntries(top, a), readOnlyEntries(top, b));
 
 const commitOf = (top, name) => {
   const r = gitAt(top, 'rev-parse', '--verify', '--quiet', `${name}^{commit}`);
@@ -1044,15 +1044,201 @@ function checkoutChange(top, head, args, dir) {
   return remote ? firstDifference(top, head, remote) : touched(ops);
 }
 
-// --continue, --skip and --abort write the tree from the state a rebase
-// saved under .git/. A sandboxed command can write that state. This guard
-// runs outside the sandbox, so it reads none of it. Each one goes to the
-// owner. --quit, --edit-todo and --show-current-patch write no tree.
+// --continue, --skip and --abort resume a rebase from the state git saved
+// under .git/. They run in the sandbox, never in the owner's shell: there
+// a sandboxed command's writes to that state could run any program.
+// --quit, --edit-todo and --show-current-patch write no tree. git accepts
+// a unique prefix of a long option, so a word that may be the prefix of a
+// resume counts as one.
 const REBASE_RESUMES = ['--continue', '--skip', '--abort'];
 
-function rebaseResume(args) {
-  const p = parseOptions(args, REBASE_OPTIONS);
-  return p === null ? null : (REBASE_RESUMES.find((a) => p.options.has(a)) ?? null);
+const mayResume = (args) =>
+  args.some((w) => {
+    const name = w.split('=')[0];
+    return name.length >= 3 && name.startsWith('--') && REBASE_RESUMES.some((a) => a.startsWith(name));
+  });
+
+// A sandboxed resume cannot write a read-only path either: git stops
+// half-way, and with an edited todo list it finishes without the branch's
+// change. So the guard reads the saved state, only ever to refuse: never
+// to let a command through or to send one to the owner. Each value it
+// reads must be a full object ID, and no value reaches git as an option
+// or a path. Forged state that parses gains nothing: in the sandbox, the
+// resume it drives can do nothing another sandboxed command cannot.
+const FULL_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const STATE_MAX = 16 * 1024 * 1024;
+
+// The folder of the rebase under way, or null when none is.
+function rebaseFolder(top) {
+  const found = [];
+  for (const name of ['rebase-merge', 'rebase-apply']) {
+    const r = gitAt(top, 'rev-parse', '--git-path', name);
+    if (r.status !== 0) throw new Unsure();
+    const path = resolve(top, r.stdout.trim());
+    let st;
+    try {
+      st = lstatSync(path);
+    } catch (error) {
+      if (error.code === 'ENOENT') continue;
+      throw new Unsure();
+    }
+    if (!st.isDirectory()) throw new Unsure();
+    found.push({ name, path });
+  }
+  if (found.length > 1) throw new Unsure();
+  return found[0] ?? null;
+}
+
+// A state file's text. A link, a pipe or a file past STATE_MAX makes the
+// guard unsure; reading a pipe would hang it. The checks look at the file
+// that is open, so a swap after them changes nothing: O_NOFOLLOW refuses a
+// link and O_NONBLOCK keeps a pipe from blocking the open.
+function stateText(folder, name, optional = false) {
+  let fd;
+  try {
+    fd = openSync(join(folder.path, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (optional && error.code === 'ENOENT') return null;
+    throw new Unsure();
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > STATE_MAX) throw new Unsure();
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// A word that must be the full ID of a commit.
+function commitId(top, word) {
+  if (!FULL_ID.test(word ?? '') || commitOf(top, word) !== word) throw new Unsure();
+  return word;
+}
+
+// A state file that holds one commit ID, such as orig-head or onto.
+function stateId(top, folder, name, optional = false) {
+  const text = stateText(folder, name, optional);
+  if (text === null) return null;
+  return commitId(top, text.endsWith('\n') ? text.slice(0, -1) : text);
+}
+
+// The first read-only path a commit changes from its parent.
+function commitTouches(top, id) {
+  const r = gitAt(top, 'rev-list', '--parents', '-n', '1', id);
+  if (r.status !== 0) throw new Unsure();
+  const ids = r.stdout.trim().split(' ');
+  if (ids[0] !== id || ids.length > 2) throw new Unsure();
+  return firstDifference(top, ids[1] ?? EMPTY_TREE, id);
+}
+
+// A rebase applies its autostash when it ends, on --continue, --skip or
+// --abort. In the sandbox it leaves out a change to a read-only path,
+// keeps the stash and still exits 0. The stash's parents are HEAD at the
+// time, the index, and a commit of the untracked files when it has any.
+function stashTouches(top, stash) {
+  const r = gitAt(top, 'rev-list', '--parents', '-n', '1', stash);
+  if (r.status !== 0) throw new Unsure();
+  const [id, base, index, untracked, ...rest] = r.stdout.trim().split(' ');
+  if (id !== stash || !index || rest.length > 0) throw new Unsure();
+  return (
+    firstDifference(top, base, stash) ??
+    firstDifference(top, base, index) ??
+    (untracked ? firstDifference(top, EMPTY_TREE, untracked) : null)
+  );
+}
+
+// The read-only entries of the index; a conflict counts as "unmerged".
+function indexEntries(top) {
+  const r = gitAt(top, 'ls-files', '--stage', '-z', '--', ...READ_ONLY.map((p) => `:(icase)${p}`));
+  if (r.status !== 0) throw new Unsure();
+  const out = new Map();
+  for (const line of r.stdout.split('\0').filter(Boolean)) {
+    const tab = line.indexOf('\t');
+    const [mode, id, stage] = line.slice(0, tab).split(' ');
+    const path = line.slice(tab + 1);
+    if (underReadOnly(path)) out.set(path, stage === '0' ? `${mode} ${id}` : 'unmerged');
+  }
+  return out;
+}
+
+// The todo commands that apply a commit, and those that write no tree.
+// git writes update-ref lines for --update-refs and label lines for
+// --rebase-merges; the guard reads only their command word. Any other line
+// makes the guard unsure: reset and merge write the tree from a label, and
+// exec runs a command the guard does not read, as at a rebase start.
+const TODO_PICKS = new Set(['pick', 'p', 'reword', 'r', 'edit', 'e', 'squash', 's', 'fixup', 'f']);
+const TODO_DROPS = new Set(['drop', 'd']);
+const TODO_NONE = new Set(['break', 'b', 'noop', 'label', 'l', 'update-ref', 'u']);
+
+// The first read-only path a commit left in the todo list changes.
+function todoTouches(top, text) {
+  for (const line of text.split('\n')) {
+    const words = line.trim().split(/\s+/);
+    const command = words[0];
+    if (command === '' || command.startsWith('#') || TODO_NONE.has(command)) continue;
+    if (!TODO_PICKS.has(command) && !TODO_DROPS.has(command)) throw new Unsure();
+    const at = (command === 'fixup' || command === 'f') && /^-[Cc]$/.test(words[1] ?? '') ? 2 : 1;
+    const id = commitId(top, words[at]);
+    const path = TODO_PICKS.has(command) ? commitTouches(top, id) : null;
+    if (path) return path;
+  }
+  return null;
+}
+
+// A read-only path the branch changed, whose change the rebase would end
+// without. last holds the read-only entries the rebase ends with.
+function droppedPath(top, onto, origHead, last) {
+  const base = readOnlyEntries(top, need(mergeBase(top, onto, origHead)));
+  const ours = readOnlyEntries(top, onto);
+  const theirs = readOnlyEntries(top, origHead);
+  for (const path of [...new Set([...base.keys(), ...theirs.keys()])].sort()) {
+    if (theirs.get(path) === base.get(path)) continue;
+    // Both sides changed it, each its own way: git would merge it, which
+    // the guard does not model.
+    if (ours.get(path) !== base.get(path) && ours.get(path) !== theirs.get(path)) throw new Unsure();
+    if (last.get(path) !== theirs.get(path)) return path;
+  }
+  return null;
+}
+
+// The verdict for git rebase --continue, --skip or --abort: the read-only
+// path it would write or end the rebase without, the one its autostash
+// would leave out, or null. git takes a resume only as the one word after
+// git rebase.
+function resumeVerdict(top, head, args) {
+  const p = need(parseOptions(args, REBASE_OPTIONS));
+  const action = REBASE_RESUMES.find((a) => p.options.has(a));
+  if (args.length !== 1 || !action) throw new Unsure();
+  const folder = rebaseFolder(top);
+  // With no rebase under way, git only prints an error.
+  if (folder === null) return null;
+  const tip = need(head === EMPTY_TREE ? null : head);
+  const origHead = stateId(top, folder, 'orig-head');
+  const onto = stateId(top, folder, 'onto');
+  const stash = stateId(top, folder, 'autostash', true);
+  const stashed = stash === null ? null : stashTouches(top, stash);
+  if (stashed) return `resumeStash:${stashed}`;
+  const change = resumeChange(top, tip, action, folder, origHead, onto);
+  return change ? `resumeReadOnly:${change}` : null;
+}
+
+function resumeChange(top, tip, action, folder, origHead, onto) {
+  // --abort puts back the branch tip, in the index and the tree.
+  if (action === '--abort') return firstDifference(top, tip, origHead) ?? firstDiff(indexEntries(top), readOnlyEntries(top, origHead));
+  // --skip first puts the index and the tree back to HEAD.
+  const skipped = action === '--skip' ? firstDiff(indexEntries(top), readOnlyEntries(top, tip)) : null;
+  if (skipped) return skipped;
+  // git rebase --edit-todo can pick any commit, so the todo list is read
+  // whether or not the branch changes a read-only path.
+  const left = folder.name === 'rebase-merge' ? todoTouches(top, stateText(folder, 'git-rebase-todo')) : null;
+  if (left) return left;
+  const replayed = replayTouches(top, [origHead, `^${onto}`]);
+  if (!replayed) return null;
+  // --apply saves numbered patches, not a todo list, and the guard reads no
+  // count: it cannot tell which commits remain.
+  if (folder.name === 'rebase-apply') return replayed;
+  return droppedPath(top, onto, origHead, action === '--skip' ? readOnlyEntries(top, tip) : indexEntries(top));
 }
 
 function rebaseChange(top, head, args) {
@@ -1135,22 +1321,24 @@ function halfApplyVerdict(words, cwd, alone) {
   if (dir === null) return 'treeForm';
   const state = repoState(dir);
   if (state === 'outside' || state === 'git-dir') return null;
-  if (state === 'error') return 'halfApplyUnsure';
-  const resume = git.sub === 'rebase' ? rebaseResume(git.args) : null;
-  if (resume) return `rebaseResume:${resume}`;
+  // A resume the guard cannot read is refused, never sent to the owner.
+  const resume = git.sub === 'rebase' && mayResume(git.args);
+  const unsure = resume ? 'resumeUnsure' : 'halfApplyUnsure';
+  if (state === 'error') return unsure;
   try {
     const top = gitAt(dir, 'rev-parse', '--show-toplevel');
-    if (top.status !== 0) return 'halfApplyUnsure';
+    if (top.status !== 0) return unsure;
     const root = top.stdout.trim();
     // An unborn HEAD has an empty tree.
     const head = commitOf(root, 'HEAD') ?? (gitAt(root, 'symbolic-ref', '--quiet', 'HEAD').status === 0 ? EMPTY_TREE : null);
+    if (resume) return resumeVerdict(root, head, git.args);
     const change =
       git.sub === 'switch' ? switchChange(root, need(head), git.args)
         : git.sub === 'checkout' ? checkoutChange(root, need(head), git.args, dir)
           : rebaseChange(root, head === EMPTY_TREE ? null : head, git.args);
     return change ? `halfApply:${change}` : null;
   } catch {
-    return 'halfApplyUnsure';
+    return unsure;
   }
 }
 
@@ -1158,7 +1346,7 @@ function halfApplyVerdict(words, cwd, alone) {
 // shell, where no guard runs. So one is returned only after every segment
 // and nested string has passed every other check: a command that another
 // rule refuses gets that rule's message, never the owner route.
-const OWNER_ROUTED = new Set(['hooksChanged', 'hooksBase', 'halfApply', 'halfApplyUnsure', 'rebaseResume']);
+const OWNER_ROUTED = new Set(['hooksChanged', 'hooksBase', 'halfApply', 'halfApplyUnsure']);
 const verdictKind = (why) => why.split(':')[0];
 
 // The owner runs the exact text in their own shell, with no guard, so it
@@ -1266,6 +1454,17 @@ function scan(text, agentType, cwd, depth, owner, context) {
   return null;
 }
 
+// The way out of a resume the guard refuses. --quit ends the rebase, keeps
+// an autostash in the stash list and writes no file; the branch still
+// points where it did before the rebase. git switch would refuse the
+// stopped step's local changes, so checkout -f drops them; the guard checks
+// that checkout like any other, and sends it to the owner when it changes
+// a read-only path.
+const RESUME_WAY_OUT =
+  'Instead: run `git rebase --quit`. It ends the rebase, keeps any autostash in the stash list, and leaves the branch where it was before the rebase. ' +
+  'Then run `git checkout -f <branch>` to drop the stopped step and return to the branch; the guard sends that command to the owner when it changes a read-only path. ' +
+  'Then tell the lead which resume was refused and why.';
+
 const MESSAGES = {
   env:
     'this command names a .env file, or a file ending in .env, other than .env.example. No tool reads, prints or edits a .env file. ' +
@@ -1294,29 +1493,18 @@ const MESSAGES = {
   halfApplyUnsure: (command) =>
     'the guard cannot tell whether this command would change a path the sandbox keeps read-only (`.githooks/`, `.claude/settings.json`, `.claude/hooks/`, `.claude/agents/` and others), so git could half-apply it: a git call failed, a name did not resolve, or an option is unknown to the guard.' +
     `Instead: ask the owner to run \`${command}\` in their own shell.`,
-  // The owner runs it outside the sandbox, on state the guard did not read,
-  // so the message names what the owner checks first. With --apply, git
-  // builds a patch from the commit on its first line while
-  // .git/rebase-apply/rebasing exists, and from its diff once that file is
-  // gone. --continue commits the index with the saved message. Each action
-  // applies the stash an autostash file names when the rebase ends.
-  rebaseResume: (command, action) =>
-    `git rebase ${action} acts on the state a rebase saved in .git/rebase-merge/ or .git/rebase-apply/. ` +
-    'A sandboxed command can write that state, so the guard does not read it. ' +
-    `Instead: ask the owner to run \`${command}\` in their own shell. ` +
-    (action === '--abort'
-      ? 'First the owner checks that orig-head there is the commit the branch held before the rebase. ' +
-        'They also check that head-name names that branch. git reflog shows both. '
-      : 'First the owner reads what the rebase will apply. ' +
-        'In .git/rebase-merge/, that is every line of the todo file, pick and exec (x) lines included. ' +
-        'In .git/rebase-apply/, it is each numbered patch, such as 0002, from the number in next to the number in last. ' +
-        'For each patch, they read the commit named on its first line, with git show, and the diff below that line. ' +
-        'Each todo line must be a commit or a command they expect, and each patch must name a commit and hold a change they expect. ') +
-    (action === '--continue'
-      ? 'git diff --cached must show only changes they expect. ' +
-        'The saved message, in .git/rebase-merge/message or .git/rebase-apply/final-commit, must be one they expect. '
-      : '') +
-    'If either folder holds an autostash file, git stash show -p --include-untracked with the ID in it must show only changes they expect.',
+  resumeReadOnly: (command, path) =>
+    `\`${command}\` would change \`${path}\`, or end the rebase without the branch's change to it. ` +
+    'The sandbox keeps that path read-only, so git would stop half-way, or exit 0 with the change left out. A resume runs only in the sandbox, never in the owner\'s shell. ' +
+    RESUME_WAY_OUT,
+  resumeStash: (command, path) =>
+    `\`${command}\` would apply an autostash that changes \`${path}\`, which the sandbox keeps read-only. ` +
+    'git would leave that change out, keep the stash, and still exit 0, so the folder would look done while it is half-applied. A resume runs only in the sandbox, never in the owner\'s shell. ' +
+    RESUME_WAY_OUT,
+  resumeUnsure: (command) =>
+    `the guard cannot tell whether \`${command}\` would change a path the sandbox keeps read-only (\`.githooks/\`, \`.claude/settings.json\`, \`.claude/hooks/\`, \`.claude/agents/\` and others): ` +
+    'a git call failed, an option is unknown to the guard, or the saved rebase state holds a value or a todo command (exec, reset, merge) the guard does not read. A resume runs only in the sandbox, never in the owner\'s shell. ' +
+    RESUME_WAY_OUT,
   treeForm:
     'a git switch, checkout or rebase must run as a command of its own, so the guard can check what it would change: git as the first word, literal words, and no other command in the line. ' +
     'Outside single quotes it may hold none of $ ` { } * ? [ ] ( ) ~ ^ # < >, and no variable may come before git. It may not use git -c, --config-env, --exec-path, --git-dir, --work-tree or --bare. ' +
