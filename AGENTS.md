@@ -130,6 +130,7 @@ The builder runs these steps for each brief.
 13. Run a dependency audit before the evidence. Fix a finding in shipped code. Log one with no fix, with its reason, in evidence part 5.
 14. The coverage floor in docs/project.md fails the check. Agents never lower it.
 15. Platforms: macOS, Linux and WSL2. `.claude/settings.json` requires the sandbox, so Claude Code will not start where it cannot run: native Windows and WSL1. docs/how-it-works.md, "Safety layers", lists what the sandbox allows.
+16. A test of an expiry, a time limit or a timed race controls the clock the code reads. It moves that clock forward while the code waits. A clock that never moves hides code that uses a time read before the wait.
 
 ## 8. The check command
 
@@ -170,6 +171,8 @@ The lead stops and asks the owner on each of these:
 7. a push rejected twice.
 
 At a stop, the lead writes the state in docs/decisions.md. It asks on one question screen. It does no more work on that change until the owner answers.
+
+At a stop, only an answer to the stop's question ends the stop. A question or a discussion message from the owner is not an approval. Answer it in plain text, not on a question screen. The stop's question still waits. Change no file for it unless it asks for that change. When a message has two readings, restate yours and confirm it. Work that waits on no stop goes on.
 
 ## 11. Rules for every role
 
