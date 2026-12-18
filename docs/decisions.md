@@ -2,7 +2,7 @@
 
 The lead writes this file. The owner's decisions get IDs D1, D2 and so on.
 
-Archive rule: when this file passes 3,000 words, the lead moves the oldest Closed entries to docs/archive/decisions.md, word for word.
+Archive rule: when this file passes 3,000 words, the lead moves the oldest Closed entries out. It also moves every Status line but the 20 newest. Both go to docs/archive/decisions.md, word for word.
 
 ## Status
 
