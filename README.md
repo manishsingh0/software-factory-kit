@@ -66,7 +66,7 @@ Prerequisites, with the versions this kit was tested on:
 - Claude Code 2.1.348
 - git 2.50
 - GitHub CLI (gh) 2.103, signed in with `gh auth login`
-- Node.js 22 or later (tested on 25; CI uses 22)
+- Node.js 22 or later (tested on 22 in CI)
 - gitleaks 8.19 or later (tested on 8.30.1)
 - macOS, Linux or WSL2, for the sandbox. Linux and WSL2 also need bubblewrap and socat.
 
