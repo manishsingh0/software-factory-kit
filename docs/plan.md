@@ -14,7 +14,7 @@ Class: setup. No spec.
 2. The owner approves it as decision D1 in docs/decisions.md.
 3. The lead writes the build brief.
 4. The builder wires `scripts/check` and `scripts/check-fast` for that stack: lint, typecheck, tests, the coverage floor from docs/project.md and a dependency audit.
-5. The brief names the package registry hosts the stack installs from, and the builder adds them to `sandbox.network.allowedDomains` in `.claude/settings.json`. Until then, the allowlist holds only github.com. docs/how-it-works.md, Safety layers item 3, says what happens to other hosts.
+5. The brief names the package registry hosts the stack installs from, and the builder adds them to `sandbox.network.allowedDomains` in `.claude/settings.json`. Until then, the allowlist holds only github.com. docs/how-it-works.md, Safety layers item 3, says what happens to other hosts. The brief also names the matching change to the expected host list in `tests/kit/wiring.test.mjs`, with its reason.
 6. Both scripts keep running the kit's own tests (`node --test "tests/kit/*.test.mjs"`).
 7. The builder makes CI run `scripts/check` for real, so the project check no longer reports "skipped".
 8. The change gets a brief, a test-first build, a review and a pressure test, like any other.
