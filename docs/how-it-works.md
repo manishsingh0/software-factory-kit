@@ -91,21 +91,16 @@ Each layer stops a different mistake. None of them is a hard security boundary: 
    - Sandboxed commands reach github.com only. Bootstrap adds the package registry hosts your stack installs from.
    - A command the sandbox blocks is never retried outside it, and sandboxed commands still ask for permission unless an allow rule covers them.
    - `gh pr` commands run outside the sandbox, because `gh` fails TLS checks inside it on macOS. `git fetch`, `git pull`, `git push` and `git ls-remote origin` run outside it too, so git can reach its credential store. The guard is the only check on those commands, so agents run each git and gh command on its own: a chained call stays sandboxed. While `.githooks/` on the branch differs from main, the guard refuses them, because they would run hooks that main never reviewed.
-4. **Git hooks** (`.githooks/`). pre-commit runs the secret scan, the copy check and `scripts/check-fast`. pre-push refuses a push to main that changes code, so code reaches main only by a merged pull request.
+4. **Git hooks** (`.githooks/`). pre-commit runs the secret scan, the copy check and `scripts/check-fast`. Some commits skip it, such as those a rebase writes. So pre-push runs the secret scan, the copy check and the message check on each commit a push sends that `origin/main` lacks. It also refuses a push to main that changes code, so code reaches main only by a merged pull request.
 5. **Rulesets on GitHub** (optional, `sh scripts/protect-main.sh`, needs admin rights). One ruleset blocks deleting and force-pushing main, with no bypass. The other requires a pull request and the three CI jobs, with repository admins as bypass so the lead's docs-only pushes still work. That bypass means it doesn't stop a push made with your own token. Rulesets need a public repo, or a private repo on GitHub Pro, Team or Enterprise; the pre-push hook protects main on every plan.
 
 ### Commands you run
 
-Some commands the guard refuses in Claude Code and sends to you. Its message ends "Instead: ask the owner to run `<command>` in their own shell". The agent returns that command to the lead, and the lead asks you to run it. There are three cases:
+Some commands the guard refuses in Claude Code and sends to you. Its message ends "Instead: ask the owner to run `<command>` in their own shell". The agent returns that command to the lead, and the lead asks you to run it. There are two cases:
 
 1. A fetch, pull, push or ls-remote while `.githooks/` on the branch differs from main. In your shell, git runs those hooks with no sandbox, so read the hook change in the pull request first.
 2. A `git switch`, `git checkout` or `git rebase` that would change one of the read-only paths listed above. Inside the sandbox, git can't write them: it would move the branch and leave old files behind. After the lead merges such a branch, you run `git switch main`, then `git pull --ff-only`.
-3. `git rebase --continue`, `--skip` or `--abort`. A sandboxed command can write the rebase's saved state, so the guard doesn't read it. Check that state before you run the command:
-   - For `--continue` or `--skip` after a standard rebase, read each line of `.git/rebase-merge/git-rebase-todo`, `pick` and `exec` (`x`) lines included. Each must be a commit or a command you expect.
-   - After a rebase with `--apply`, `.git/rebase-apply/` holds numbered patch files, such as `0002`, not a todo file. Read each patch from the number in `next` to the number in `last`. Read the commit named on its first line, with `git show`, and the diff below that line. git applies the commit while the file `rebasing` is there, and the diff once it is gone.
-   - For `--continue` only, `git diff --cached` must show only changes you expect. The saved message in `.git/rebase-merge/message` or `.git/rebase-apply/final-commit` must be one you expect: git commits both.
-   - For `--abort`, check with `git reflog` that `orig-head` and `head-name` name the branch and commit from before the rebase.
-   - For all three: if either folder holds an `autostash` file, run `git stash show -p --include-untracked` with the ID in it. git applies that stash when the rebase ends.
+You never run `git rebase --continue`, `--skip` or `--abort`. A sandboxed command can write the rebase's saved state, and in your shell git would act on it with no sandbox. So agents run all three in the sandbox. The guard refuses a resume that would write a read-only path, drop the branch's own change to one, or apply an autostash that changes one. It also refuses a resume it can't read. Its message names the way out: `git rebase --quit`, then `git checkout -f <branch>`. That checkout returns the branch to where it was. When it changes a read-only path, it comes to you as case 2.
 
 ### Guardrails and written rules
 
@@ -127,11 +122,9 @@ A guardrail stops a mistake by itself. A written rule relies on an agent to foll
 2. The switch check misses a command that the shell assembles, such as `git${IFS}switch`, `xargs git`, `git submodule foreach` or `git filter-branch`. The worst result is a half-switched folder. The hook files stay unwritable.
 3. `git restore`, `reset`, `stash`, `merge`, `cherry-pick` and `revert` aren't checked for read-only paths. None is pre-allowed, so Claude Code asks you first.
 4. The guard can't see what a script or a test runs.
-5. The rebase checks above miss some saved state that git reads when you resume:
-   - `.git/rebase-apply/apply-opt` holds options for each patch. A planted `--directory` moved where a patch landed in a test; `-R`, `--include` and `--exclude` can change it too.
-   - `.git/rebase-merge/strategy` names the merge strategy. A planted name might make git run a program from the work tree. Untested.
-   - `.git/rebase-merge/strategy_opts` can settle a conflict you never see.
-   - `head-name`, `author-script` and, with `--merge`, `update-refs` set the branch, the author and other branches the rebase moves.
+5. A rebase can stop on a conflict before it reaches a commit that changes a read-only path. In the sandbox, git can't apply that commit, so the guard refuses the resume. The agent quits the rebase, the branch returns to where it was, and the lead asks you what to do. No route finishes that rebase without your shell.
+6. A sandboxed command can move local `main` and `origin/main`, and write replace refs and grafts. git commands that run outside the sandbox later read them. pre-push measures the commits it checks from the local `origin/main`, so a moved ref can hide a commit from it. CI scans the full history for secrets on each pull request.
+7. pre-push can't run `scripts/check-fast` on each pushed commit: it runs outside the sandbox, and the tests are code an agent writes. CI runs the tests on each pull request.
 
 ## What the owner does
 

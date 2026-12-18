@@ -137,10 +137,10 @@ Steps:
 
 ## Costs and limits
 
-- `.claude/settings.json` pre-allows the routine commands: `git` status, diff, log, show, add, commit, switch, fetch and pull; `git rebase origin/main` and `--continue`, though the guard sends `--continue` to you; `git push origin` and `git ls-remote origin`; `gh pr` create, view, edit, checks and merge; `node --test`; and `sh scripts/check`, `sh scripts/check-fast` and `sh scripts/setup.sh`. The guard still runs before each. Claude Code asks before any other command.
+- `.claude/settings.json` pre-allows the routine commands: `git` status, diff, log, show, add, commit, switch, fetch and pull; `git rebase origin/main` and `--continue`; `git push origin` and `git ls-remote origin`; `gh pr` create, view, edit, checks and merge; `node --test`; and `sh scripts/check`, `sh scripts/check-fast` and `sh scripts/setup.sh`. The guard still runs before each. Claude Code asks before any other command.
 - Sandboxed commands, your own tests included, reach only github.com and can't read `.env` files, `.env.example` included. Run work that needs real secrets outside Claude Code. The guard also refuses a few safe commands, such as `cp .env.example .env`; run those yourself.
 - The guard refuses `git commit` and `git push` until `sh scripts/setup.sh` has switched the hooks on.
-- Some commands go to you to run in your own shell: a push of a branch that changes `.githooks/`, a switch across Claude Code's read-only files, and a rebase `--continue`, `--skip` or `--abort`. The lead asks you each time. [Commands you run](docs/how-it-works.md#commands-you-run) says what to check first.
+- Some commands go to you to run in your own shell: a push of a branch that changes `.githooks/`, and a switch across Claude Code's read-only files. Rebase resumes run in the sandbox. The lead asks you each time. [Commands you run](docs/how-it-works.md#commands-you-run) says what to check first.
 - Every role runs a large model at high effort. One behaviour change takes 7 subagent runs when reviews find nothing, and 13 with one spec fix, one round of review fixes and one build fix-up.
 - The method can't rescue a vague spec.
 - Tested on macOS only; the CI workflow targets Ubuntu.
