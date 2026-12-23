@@ -33,6 +33,8 @@ End state: what exists when the workflow is complete.
 
 Numbered steps, one instruction each. Put a caution before the step it applies to.
 
+State what happens on an empty list, a double submit and a partial failure. If one does not apply, say why.
+
 ## 6. Screens or interfaces
 
 One subsection per screen, endpoint or command. For each: who uses it, each field with its type and validation, each action, and each error message with the field and the fix.
