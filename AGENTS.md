@@ -131,6 +131,7 @@ The builder runs these steps for each brief.
 14. The coverage floor in docs/project.md fails the check. Agents never lower it.
 15. Platforms: macOS, Linux and WSL2. `.claude/settings.json` requires the sandbox, so Claude Code will not start where it cannot run: native Windows and WSL1. docs/how-it-works.md, "Safety layers", lists what the sandbox allows.
 16. A test of an expiry, a time limit or a timed race controls the clock the code reads. It moves that clock forward while the code waits. A clock that never moves hides code that uses a time read before the wait.
+17. A test must fail when what its title claims is false. Evidence cites a test only for what that test checks.
 
 ## 8. The check command
 
