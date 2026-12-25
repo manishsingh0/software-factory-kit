@@ -132,10 +132,11 @@ The builder runs these steps for each brief.
 15. Platforms: macOS, Linux and WSL2. `.claude/settings.json` requires the sandbox, so Claude Code will not start where it cannot run: native Windows and WSL1. docs/how-it-works.md, "Safety layers", lists what the sandbox allows.
 16. A test of an expiry, a time limit or a timed race controls the clock the code reads. It moves that clock forward while the code waits. A clock that never moves hides code that uses a time read before the wait.
 17. A test must fail when what its title claims is false. Evidence cites a test only for what that test checks.
+18. In a web app, each behaviour a user sees has a real-browser test on the running app. The change that adds the behaviour adds that test. A web feature is not done until the test passes in `scripts/check`. A simulated browser, such as jsdom, does not count.
 
 ## 8. The check command
 
-1. `scripts/check` runs everything: lint, typecheck where the stack has one, the full tests, the coverage floor, the dependency audit and the kit's own tests.
+1. `scripts/check` runs everything: lint, typecheck where the stack has one, the full tests, the coverage floor, the dependency audit and the kit's own tests. For a web app, it also starts the built app and tests it in a real browser.
 2. `scripts/check-fast` runs what a commit needs: lint, typecheck, the tests of the changed parts and the kit's own tests. pre-commit runs it on every code commit.
 3. The kit's own tests run with `node --test "tests/kit/*.test.mjs"`.
 4. Until bootstrap replaces them, `scripts/check-fast` runs the kit's own tests. It prints "Stack not configured yet: plan item 1, bootstrap, wires the project checks." and exits with the tests' result.

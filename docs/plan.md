@@ -13,8 +13,8 @@ Class: setup. No spec.
 1. The lead recommends a stack, with reasons and its mainstream default, against docs/project.md.
 2. The owner approves it as decision D1 in docs/decisions.md.
 3. The lead writes the build brief.
-4. The builder wires `scripts/check` and `scripts/check-fast` for that stack: lint, typecheck, tests, the coverage floor from docs/project.md and a dependency audit.
-5. The brief names the package registry hosts the stack installs from, and the builder adds them to `sandbox.network.allowedDomains` in `.claude/settings.json`. Until then, the allowlist holds only github.com. docs/how-it-works.md, Safety layers item 3, says what happens to other hosts. The brief also names the matching change to the expected host list in `tests/kit/wiring.test.mjs`, with its reason.
+4. The builder wires `scripts/check` and `scripts/check-fast` for that stack: lint, typecheck, tests, the coverage floor from docs/project.md and a dependency audit. For a web app, `scripts/check` also starts the built app and tests it in a real browser. On macOS that needs the setting in docs/how-it-works.md, known limit 9. The lead asks the owner for it with D1.
+5. The brief names the package registry hosts the stack installs from, and the builder adds them to `sandbox.network.allowedDomains` in `.claude/settings.json`. Until then, the allowlist holds only github.com. docs/how-it-works.md, Safety layers item 3, says what happens to other hosts. The brief also names the matching change to the expected host list in `tests/kit/wiring.test.mjs`, with its reason. For a web app, the brief also names the host the test browser downloads from. It names a gitignored folder in the project that holds the browser. If the owner said yes to the setting in known limit 9, the brief names that change too. It names the Chromium mode: `--single-process` in the macOS sandbox, and normal in CI.
 6. Both scripts keep running the kit's own tests (`node --test "tests/kit/*.test.mjs"`).
 7. The builder makes CI run `scripts/check` for real, so the project check no longer reports "skipped".
 8. The change gets a brief, a test-first build, a review and a pressure test, like any other.
