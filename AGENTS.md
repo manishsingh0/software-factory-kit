@@ -53,7 +53,7 @@ Write sets:
 5. Three change classes need no new spec version first. A defect fix builds against the approved spec it breaks. A setup change (tooling, stack or CI) needs no spec. A look-only change (text, colour or layout, and no field, rule, data or route) is recorded in the spec's next version. The brief names the class.
 6. When a build finds a gap or a contradiction in the spec, the builder lists it under spec deviations and builds only what the spec states.
 7. A mockup that the owner gives for a screen is part of that screen's spec. The spec names the mockup file and states each difference the build must have from it. For a screen with no mockup, the spec says "Mockup: none", and the builder chooses the layout.
-8. The lead saves each mockup as a PNG or JPG file in docs/specs/mockups/, because a reviewer cannot open a link. Its name has no space, and a changed mockup gets a new name. The pre-push hook refuses an image pushed to main, so the builder commits it on the change's branch.
+8. The lead saves each mockup as a PNG or JPG in docs/specs/mockups/, because a reviewer cannot open a link. Its name has no space, and a changed mockup gets a new name. The pre-push hook refuses an image pushed to main, so the builder commits it on the change's branch.
 
 ## 4. Decisions
 
