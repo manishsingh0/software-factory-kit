@@ -8,6 +8,7 @@ The lead copies this file to docs/briefs/<plan item>-<short name>.md for each pi
 - Plan item: its number and name in docs/plan.md.
 - Spec: its path and version, from docs/specs/README.md. A setup change writes "none: setup change". A look-only change names the spec it will be recorded in.
 - Sections to read: the spec sections the builder reads.
+- Mockup: the path of each mockup for the screens this brief builds or changes, or "none". A new mockup also goes in the write set. List each built look-only change to these screens that the spec does not record yet.
 - Branch: the branch name.
 - Write set: each path or folder the subagent may change.
 
@@ -57,7 +58,7 @@ A brief for the spec-writer replaces the parts above with these:
 
 1. Header: the plan item, the spec path, the version to draft, and the sections in scope. Write set: the spec's path.
 2. The change: the owner's words, quoted, and the lead's one-line reading of them.
-3. Inputs: the decisions, sibling spec sections and code paths the spec-writer reads, and the built look-only changes not yet recorded in this spec.
+3. Inputs: the decisions, the path of each mockup or "none", sibling spec sections and code paths the spec-writer reads, and the built look-only changes not yet recorded in this spec.
 4. Constraints: no command runs; questions for the owner go in the returned text; under 5,000 words.
 5. Return: the draft's path, its version line, a summary of the change and each open question.
 
