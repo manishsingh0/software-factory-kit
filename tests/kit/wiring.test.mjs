@@ -329,6 +329,7 @@ const REVIEW_ID_SCANNED = [
   '.claude/hooks/command-guard.mjs',
   ...['pre-commit', 'commit-msg', 'pre-merge-commit', 'pre-push'].map((h) => `.githooks/${h}`),
   ...['command-guard', 'githooks', 'wiring'].map((t) => `tests/kit/${t}.test.mjs`),
+  'scripts/kit-tests-fast',
   'scripts/setup.sh',
   'scripts/protect-main.sh',
   '.github/pull_request_template.md',
@@ -344,7 +345,7 @@ function reviewIdHits(root) {
 }
 
 test('no kit file cites a review ID', () => {
-  assert.equal(REVIEW_ID_SCANNED.length, 23);
+  assert.equal(REVIEW_ID_SCANNED.length, 24);
   // A renamed kit file fails here, so the list is kept current.
   for (const path of REVIEW_ID_SCANNED) assert.ok(existsSync(join(KIT, path)), `${path} exists`);
   assert.deepEqual(REVIEW_ID_SCANNED.filter((path) => SECRET_FILE.test(basename(path))), []);

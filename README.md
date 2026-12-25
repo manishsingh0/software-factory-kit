@@ -108,7 +108,8 @@ Steps:
 | [scripts/protect-main.sh](scripts/protect-main.sh) | Optional: applies the rulesets to main |
 | [scripts/setup.sh](scripts/setup.sh) | Switches on the hooks and checks your tools |
 | [scripts/check](scripts/check) | The full check; a placeholder until bootstrap |
-| [scripts/check-fast](scripts/check-fast) | The per-commit check; runs the kit's tests until bootstrap |
+| [scripts/check-fast](scripts/check-fast) | The per-commit check; runs only `scripts/kit-tests-fast` until bootstrap |
+| [scripts/kit-tests-fast](scripts/kit-tests-fast) | The kit's own tests for a commit; runs the slow ones only when a file they depend on changed |
 | [docs/project.md](docs/project.md) | The one file you fill in |
 | [docs/how-it-works.md](docs/how-it-works.md) | The flow of one change, with a diagram |
 | [docs/plan.md](docs/plan.md) | The ordered plan, starting with bootstrap |

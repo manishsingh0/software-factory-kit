@@ -1,12 +1,10 @@
 #!/bin/sh
-# What a commit needs: lint, typecheck, tests of the changed parts, and the
-# kit's own tests. pre-commit runs it on every code commit.
-# Until plan item 1, bootstrap, replaces this placeholder, it runs the kit's
-# own tests only, so code commits work before a stack exists.
+# What a commit needs: lint, typecheck, tests of the changed parts, and
+# scripts/kit-tests-fast. pre-commit runs it on every code commit.
+# Until plan item 1, bootstrap, replaces this placeholder, it runs only
+# scripts/kit-tests-fast, so code commits work before a stack exists.
 cd "$(dirname "$0")/.." || exit 1
-# The dot reporter keeps a commit's output short; it still prints each
-# failing test with its error.
-node --test --test-reporter=dot "tests/kit/*.test.mjs"
+sh scripts/kit-tests-fast
 status=$?
 echo "Stack not configured yet: plan item 1, bootstrap, wires the project checks."
 exit "$status"
