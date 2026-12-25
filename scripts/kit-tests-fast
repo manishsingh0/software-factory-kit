@@ -1,0 +1,17 @@
+#!/bin/sh
+# The kit's own tests, for a commit. Two test files are slow: those of the
+# command guard and the git hooks. They read only the four folders below, so
+# they run only when a file there differs from HEAD, or when git can't tell.
+cd "$(dirname "$0")/.." || exit 1
+# git status compares the work tree too: on git commit -a, the index that
+# git shows here does not hold the change yet.
+changed=$(git status --porcelain --untracked-files=all -- \
+  .claude/hooks .githooks scripts tests/kit) || changed=unknown
+files='*'
+if [ -z "$changed" ]; then
+  files='!(command-guard|githooks)'
+  echo "Slow kit tests left out: no file they depend on changed. CI runs them."
+fi
+# The dot reporter keeps a commit's output short; it still prints each
+# failing test with its error.
+node --test --test-reporter=dot "tests/kit/$files.test.mjs"

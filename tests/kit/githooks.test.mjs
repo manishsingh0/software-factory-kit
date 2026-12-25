@@ -4,7 +4,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, chmodSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -439,4 +439,88 @@ for (const [name, uname] of [
 test('setup.sh on macOS needs no bubblewrap', () => {
   const r = runSetup({ claudeVersion: '2.1.348', executable: true, uname: { s: 'Darwin', r: '24.6.0' } });
   assert.doesNotMatch(r.stderr, /bubblewrap|WSL2/);
+});
+
+// scripts/kit-tests-fast, run in a temporary repo of its own. Each test file
+// there is a stub that logs its name, so a case sees which files ran. With
+// hook, git commit -a runs the script through the kit's pre-commit hook.
+const EVERY_FILE = ['added', 'command-guard', 'githooks', 'wiring'];
+
+function runKitTestsFast(change, hook = false) {
+  const dir = mkdtempSync(join(tmpdir(), 'kit-fast-'));
+  try {
+    // With NODE_TEST_CONTEXT set, node --test runs no file and exits 0.
+    const { NODE_TEST_CONTEXT: _, ...clean } = env;
+    const run = (cmd, ...args) => spawnSync(cmd, args, { cwd: dir, env: clean, encoding: 'utf8' });
+    const git = (...args) => {
+      const r = run('git', ...args);
+      assert.equal(r.status, 0, r.stderr);
+    };
+    const put = (path, text) => {
+      mkdirSync(join(dir, path, '..'), { recursive: true });
+      writeFileSync(join(dir, path), text);
+    };
+    for (const name of EVERY_FILE) {
+      put(`tests/kit/${name}.test.mjs`, `import { appendFileSync } from 'node:fs';\nappendFileSync('.review/ran', '${name}\\n');\n`);
+    }
+    for (const path of ['.claude/hooks/a.mjs', 'scripts/a.sh', 'src/a.js']) put(path, `// ${path}\n`);
+    put('.review/ran', '');
+    put('.gitignore', '.review/\n');
+    cpSync(join(KIT, '.githooks'), join(dir, '.githooks'), { recursive: true });
+    cpSync(join(KIT, 'scripts/kit-tests-fast'), join(dir, 'scripts/kit-tests-fast'));
+    put('scripts/check-fast', '#!/bin/sh\nexec sh scripts/kit-tests-fast\n');
+    chmodSync(join(dir, 'scripts/check-fast'), 0o755);
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.name', 'Kit Test');
+    git('config', 'user.email', 'kit-test@example.com');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'Start the test repo');
+    change({ git, put });
+    if (hook) git('config', 'core.hooksPath', '.githooks');
+    const r = hook ? run('git', 'commit', '-q', '-a', '-m', 'Change a file') : run('sh', 'scripts/kit-tests-fast');
+    const ran = readFileSync(join(dir, '.review/ran'), 'utf8').split('\n').filter(Boolean).sort();
+    return { ...r, ran, saysLeftOut: /left out.*CI runs them/.test(r.stdout + r.stderr) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('kit-tests-fast leaves out only the two slow files when nothing they test changed', () => {
+  const r = runKitTestsFast(({ git, put }) => {
+    put('src/a.js', 'export const a = 1;\n');
+    git('add', 'src/a.js');
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ran, ['added', 'wiring']);
+  assert.equal(r.saysLeftOut, true);
+});
+
+for (const [name, change, hook] of [
+  ...['.claude/hooks/a.mjs', '.githooks/pre-push', 'scripts/a.sh', 'tests/kit/new.txt'].map((path) => [
+    `${path} changes`, ({ git, put }) => { put(path, '# changed\n'); git('add', path); }]),
+  ['a file they test is deleted', ({ git }) => git('rm', '-q', 'scripts/a.sh')],
+  ['a file they test is renamed out of its folder', ({ git }) => git('mv', 'scripts/a.sh', 'src/a.sh')],
+  ['git commit -a changes the guard', ({ put }) => put('.claude/hooks/a.mjs', '// changed\n'), true],
+  ['a new file is untracked and the git config hides it', ({ git, put }) => {
+    git('config', 'status.showUntrackedFiles', 'no');
+    put('.claude/hooks/new.mjs', '// new\n');
+  }],
+  // Git refuses to read a repo whose format it does not know.
+  ['git cannot say what changed', ({ git }) => git('config', 'core.repositoryFormatVersion', '99')],
+]) {
+  test(`kit-tests-fast runs every kit test when ${name}`, { skip: hook && SKIP }, () => {
+    const r = runKitTestsFast(change, hook);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.ran, EVERY_FILE);
+    assert.equal(r.saysLeftOut, false);
+  });
+}
+
+test('kit-tests-fast fails when a kit test fails', () => {
+  const r = runKitTestsFast(({ git, put }) => {
+    put('tests/kit/added.test.mjs', "throw new Error('broken');\n");
+    git('commit', '-q', '-a', '-m', 'Break a kit test');
+  });
+  assert.notEqual(r.status, 0);
+  assert.deepEqual(r.ran, ['wiring']);
 });
