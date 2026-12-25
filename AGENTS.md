@@ -136,7 +136,7 @@ The builder runs these steps for each brief.
 
 ## 8. The check command
 
-1. `scripts/check` runs everything: lint, typecheck where the stack has one, the full tests, the coverage floor, the dependency audit and the kit's own tests. For a web app, it also starts the built app and tests it in a real browser.
+1. `scripts/check` runs everything: lint, typecheck where the stack has one, the full tests, the coverage floor, the dependency audit and the kit's own tests. For a web app, it also starts the built app and tests it in a real browser. docs/how-it-works.md, known limit 9, names the one exception, on macOS.
 2. `scripts/check-fast` runs what a commit needs: lint, typecheck, the tests of the changed parts and the kit's own tests. pre-commit runs it on every code commit.
 3. The kit's own tests run with `node --test "tests/kit/*.test.mjs"`.
 4. Until bootstrap replaces them, `scripts/check-fast` runs the kit's own tests. It prints "Stack not configured yet: plan item 1, bootstrap, wires the project checks." and exits with the tests' result.
