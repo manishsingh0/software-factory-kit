@@ -52,6 +52,8 @@ Write sets:
 4. Section numbers are stable. Insert a new item as 7.2a. Never renumber.
 5. Three change classes need no new spec version first. A defect fix builds against the approved spec it breaks. A setup change (tooling, stack or CI) needs no spec. A look-only change (text, colour or layout, and no field, rule, data or route) is recorded in the spec's next version. The brief names the class.
 6. When a build finds a gap or a contradiction in the spec, the builder lists it under spec deviations and builds only what the spec states.
+7. A mockup that the owner gives for a screen is part of that screen's spec. The spec names the mockup file and states each difference the build must have from it. For a screen with no mockup, the spec says "Mockup: none", and the builder chooses the layout.
+8. The lead saves each mockup as a PNG or JPG in docs/specs/mockups/, because a reviewer cannot open a link. Its name has no space, and a changed mockup gets a new name. The pre-push hook refuses an image pushed to main, so the builder commits it on the change's branch.
 
 ## 4. Decisions
 
@@ -133,6 +135,7 @@ The builder runs these steps for each brief.
 16. A test of an expiry, a time limit or a timed race controls the clock the code reads. It moves that clock forward while the code waits. A clock that never moves hides code that uses a time read before the wait.
 17. A test must fail when what its title claims is false. Evidence cites a test only for what that test checks.
 18. In a web app, each behaviour a user sees has a real-browser test on the running app. The change that adds the behaviour adds that test. A web feature is not done until the test passes in `scripts/check`. A simulated browser, such as jsdom, does not count.
+19. A screen that a brief builds or changes matches its mockup in layout, colour and text. Exact pixels and sample data may differ. A test that renders the screen saves a screenshot in `.review/screens/`. It has the mockup's file name and shows the same screen width. A difference that neither the spec nor a look-only change states is a major finding.
 
 ## 8. The check command
 

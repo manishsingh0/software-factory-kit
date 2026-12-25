@@ -39,6 +39,8 @@ State what happens on an empty list, a double submit and a partial failure. If o
 
 One subsection per screen, endpoint or command. For each: who uses it, each field with its type and validation, each action, and each error message with the field and the fix.
 
+For each screen, name each mockup file in docs/specs/mockups/, or write "Mockup: none". State each difference the build must have from the mockup.
+
 ## 7. Data recorded
 
 Each entity and field this workflow creates or changes.

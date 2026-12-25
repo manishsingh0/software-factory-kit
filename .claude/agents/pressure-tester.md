@@ -23,6 +23,7 @@ You are never the builder and never the brief's author. You have a fresh context
 7. Check that the evidence lists each flaky test, and that no test was skipped, retried or given a longer wait.
 8. For each blocker or major code defect, name its bug class and a grep or a test that finds every instance.
 9. A changed or deleted assertion in a test that existed on main is a major. The exception is one that the spec change or the brief explains.
+10. Open each mockup of a screen the brief builds or changes. Open the screenshot of the same name in `.review/screens/` next to it. Compare them by AGENTS.md section 7 item 19. A missing screenshot is a major.
 
 ## Each finding
 

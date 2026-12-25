@@ -4,7 +4,7 @@ This page follows one change from your description to a merged pull request. AGE
 
 ## The flow of one change
 
-1. You describe the change to the lead in plain words.
+1. You describe the change to the lead in plain words. If you have a mockup of a screen, give the lead the path of its PNG or JPG file.
 2. The lead classifies it in one line: setup, look-only, defect or behaviour change.
 3. For a behaviour change, the spec-writer drafts a spec version. The brief-reviewer checks the spec-writer's brief first, and the spec-reviewer tries to break the draft.
 4. You approve the spec, or ask for changes. A behaviour change gets built only from an approved spec.
