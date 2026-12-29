@@ -33,7 +33,7 @@ End state: what exists when the workflow is complete.
 
 Numbered steps, one instruction each. Put a caution before the step it applies to.
 
-State what happens on an empty list, a double submit and a partial failure. If one does not apply, say why.
+State what happens on an empty list, a double submit, a partial failure, and a lost or late reply. For that reply, state what the user sees and what repeating the action does. If one does not apply, say why.
 
 ## 6. Screens or interfaces
 
