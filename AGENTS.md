@@ -136,6 +136,7 @@ The builder runs these steps for each brief.
 17. A test must fail when what its title claims is false. Evidence cites a test only for what that test checks.
 18. In a web app, each behaviour a user sees has a real-browser test on the running app. The change that adds the behaviour adds that test. A web feature is not done until the test passes in `scripts/check`. A simulated browser, such as jsdom, does not count.
 19. A screen that a brief builds or changes matches its mockup in layout, colour and text. Exact pixels and sample data may differ. A test that renders the screen saves a screenshot in `.review/screens/`. It has the mockup's file name and shows the same screen width. A difference that neither the spec nor a look-only change states is a major finding.
+20. An action repeated because its reply was lost or late never takes effect twice. After a late reply, the screen shows what the user chose last. Each action uses the record it was started on.
 
 ## 8. The check command
 
