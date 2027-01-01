@@ -89,7 +89,7 @@ Use these steps in place of steps 1 to 6.
    - The default branch is `main`, the one name the kit uses. If yours has another name, rename it on GitHub and in your clone.
    - The lead saves its notes straight to `main`, often. So GitHub must let each person push there, and allow merge commits. If a push to `main` publishes your project, make publishing skip Markdown-only changes, or accept it.
    - `gitleaks git --redact -v .` finds no secret, because CI scans the whole history. Replace each real secret at its source. Then list the fingerprint gitleaks prints in `.gitleaksignore`.
-2. Commit and push your work, then switch to a new branch. In the repo's top folder, copy the kit's files in. This replaces no file of yours, and lists each one it kept:
+2. Commit and push your work. Run `git switch main` and `git pull`, then switch to a new branch. In the repo's top folder, copy the kit's files in. This replaces no file of yours, and lists each one it kept:
 
    ```sh
    kit=$(mktemp -d) &&
@@ -110,9 +110,9 @@ Use these steps in place of steps 1 to 6.
    | .gitignore | Add the kit's blocks for secrets, Claude Code local files and `.review/`. Remove any line that hides a kit file, such as `.claude/` |
    | .env.example, .gitattributes | Keep yours |
    | .claude/settings.json | Use the kit's. Its tests check the allowed commands and hosts |
-   | Any other file | Rename yours, and copy the kit's in |
+   | Any other file | Rename yours, update what calls it, and copy the kit's in |
 
-4. Remove Husky, or any other tool that installs git hooks. It can switch off the kit's hooks, the secret scan included. Bootstrap moves its checks into `scripts/check-fast`.
+4. Note the checks that Husky, or any other tool that installs git hooks, runs. Then remove the tool: it can switch off the kit's hooks, the secret scan included. Bootstrap moves its checks into `scripts/check-fast`.
 5. Leave the kit's files out of your own test runner, linter, formatter and published docs site. Vitest, for example, picks up `tests/kit/` and fails.
 6. Run `sh scripts/setup.sh` and fill in [docs/project.md](docs/project.md). Commit, push the branch and merge it with a pull request. Then run `git switch main` and `git pull`.
 7. Start the lead with `claude --agent lead`, and send: "Run plan item 1, bootstrap. This repo already has code."
@@ -122,7 +122,7 @@ Use these steps in place of steps 1 to 6.
 The kit suits two or three people who trust each other. Each works in their own clone, with their own lead.
 
 1. Each person runs `sh scripts/setup.sh` once in their clone.
-2. In docs/project.md, section 9, write that the project has a team, and name one owner by their git `user.name`. Only the owner approves specs and makes Tier 1 decisions. Another person's lead waits for them.
+2. In docs/project.md, section 9, write that the project has a team, and name one owner by their git `user.name`. Only the owner approves specs and makes Tier 1 decisions.
 
 One risk stays: a person who skips `sh scripts/setup.sh` can push code straight to `main`, and CI checks it only afterwards. `scripts/protect-main.sh` stops that for everyone but repository admins. It also stops a non-admin's lead from saving its notes.
 
