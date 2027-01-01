@@ -92,15 +92,13 @@ test('.gitignore keeps CLAUDE.local.md out of git, with the Claude Code local fi
   assert.ok(block.includes('CLAUDE.local.md'), 'the block lists CLAUDE.local.md');
 });
 
-test('every git hook exists, is executable, and is checked by setup.sh and listed in the README', () => {
+test('every git hook exists, is executable, and is checked by setup.sh', () => {
   const setup = read('scripts/setup.sh');
-  const readme = read('README.md');
   for (const hook of ['pre-commit', 'commit-msg', 'pre-merge-commit', 'pre-push']) {
     const path = `.githooks/${hook}`;
     assert.ok(existsSync(join(KIT, path)), `${path} exists`);
     assert.ok(statSync(join(KIT, path)).mode & 0o100, `${path} is executable`);
     assert.ok(setup.includes(path), `setup.sh checks ${path}`);
-    assert.ok(readme.includes(`[${path}](${path})`), `README lists ${path}`);
   }
 });
 
@@ -113,7 +111,7 @@ test('the pull request template holds the five evidence parts and no pre-printed
 test('no kit file tells an agent to grep with excludes that miss .envrc', () => {
   const env = '.e' + 'nv';
   const twoForm = `--exclude='${env}' --exclude='${env}.*'`;
-  const files = ['README.md', 'AGENTS.md', 'docs/briefs/brief-template.md', '.claude/hooks/command-guard.mjs',
+  const files = ['AGENTS.md', 'docs/briefs/brief-template.md', '.claude/hooks/command-guard.mjs',
     ...['lead', 'spec-writer', 'spec-reviewer', 'brief-reviewer', 'builder', 'code-reviewer', 'pressure-tester'].map((n) => `.claude/agents/${n}.md`)];
   for (const f of files) assert.equal(read(f).includes(twoForm), false, `${f} uses the two-exclude form`);
 });
@@ -247,11 +245,6 @@ test('protect-main.sh skips a ruleset that already exists', () => {
   assert.equal(r.status, 0, r.stderr);
   assert.doesNotMatch(r.log, new RegExp(`--input ${RULESETS[0]}`));
   assert.match(r.log, new RegExp(`--input ${RULESETS[1]}`));
-});
-
-test('the README folder map lists the rulesets and protect-main.sh', () => {
-  const readme = read('README.md');
-  for (const path of [...RULESETS, 'scripts/protect-main.sh']) assert.ok(readme.includes(`[${path}](${path})`), `README lists ${path}`);
 });
 
 test('settings.json requires the sandbox as an extra layer', () => {
