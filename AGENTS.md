@@ -54,7 +54,7 @@ Write sets:
 6. When a build finds a gap or a contradiction in the spec, the builder lists it under spec deviations and builds only what the spec states.
 7. A mockup that the owner gives for a screen is part of that screen's spec. The spec names the mockup file and states each difference the build must have from it. For a screen with no mockup, the spec says "Mockup: none", and the builder chooses the layout.
 8. The lead saves each mockup as a PNG or JPG in docs/specs/mockups/, because a reviewer cannot open a link. Its name has no space, and a changed mockup gets a new name. The pre-push hook refuses an image pushed to main, so the builder commits it on the change's branch.
-9. Code older than the kit has no spec. A behaviour change or a defect fix there starts with a spec of the one workflow it touches, never of the whole codebase.
+9. Code older than the kit has no spec. A behaviour change or a defect fix there starts with a spec of the one workflow it touches, never of the whole codebase. A look-only change there needs no spec.
 
 ## 4. Decisions
 
@@ -181,7 +181,7 @@ At a stop, the lead writes the state in docs/decisions.md. It asks on one questi
 
 At a stop, only an answer to the stop's question ends the stop. A question or a discussion message from the owner is not an approval. Answer it in plain text, not on a question screen. The stop's question still waits. Change no file for it unless it asks for that change. When a message has two readings, restate yours and confirm it. Work that waits on no stop goes on.
 
-In a team, docs/project.md section 9 says so and names the owner by git `user.name`. When another person runs the lead, stops 1 and 2 still wait for the owner. The lead pushes its Status line to main. The owner answers in their own lead session, and that lead only records the answer.
+In a team, docs/project.md section 9 says so and names the owner by git `user.name`. When another person runs the lead, stops 1 and 2 still wait for the owner. The lead pushes its Status line and any draft spec to main. The owner answers in their own lead session, and that lead only records the answer.
 
 ## 11. Rules for every role
 

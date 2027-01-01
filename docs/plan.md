@@ -23,7 +23,7 @@ In a repo that had code before the kit, these replace steps 1 and 2:
 
 1. The lead keeps the stack. It lists the tests and checks the repo has.
 2. It runs them before any change, and shows the owner each test that already fails. Some fail only in the sandbox, which blocks `.env` files, local ports and other hosts. It says which.
-3. The owner approves as D1: the checks to connect, what happens to each failing test, and the coverage floor. The floor starts at the measured figure.
+3. The owner approves as D1: the checks to connect, what happens to each failing test, and the coverage floor. The floor starts at the measured figure, and the owner sets it in docs/project.md, section 7.
 
 Step 4 then connects what the repo has, and adds only what is missing.
 

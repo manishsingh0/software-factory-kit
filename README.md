@@ -86,8 +86,8 @@ Steps:
 Use these steps in place of steps 1 to 6.
 
 1. Check three things first:
-   - The default branch is `main`, the one name the kit uses. If yours has another name, rename it on GitHub.
-   - A push to `main` may publish your project. The lead saves its notes to `main` often, so make publishing skip Markdown-only changes, or accept it.
+   - The default branch is `main`, the one name the kit uses. If yours has another name, rename it on GitHub and in your clone.
+   - The lead saves its notes straight to `main`, often. So GitHub must let each person push there, and allow merge commits. If a push to `main` publishes your project, make publishing skip Markdown-only changes, or accept it.
    - `gitleaks git --redact -v .` finds no secret, because CI scans the whole history. Replace each real secret at its source. Then list the fingerprint gitleaks prints in `.gitleaksignore`.
 2. Commit and push your work, then switch to a new branch. In the repo's top folder, copy the kit's files in. This replaces no file of yours, and lists each one it kept:
 
