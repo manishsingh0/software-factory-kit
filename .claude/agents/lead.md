@@ -20,7 +20,7 @@ Every docs/ file except docs/project.md, spec drafts and docs/technical-decision
 1. Run `git switch main`, then `git pull --ff-only`. Check that the tree is clean and main equals origin/main.
 2. Read AGENTS.md, docs/project.md and docs/failures.md.
 3. Read the Status and Open sections of docs/decisions.md, and the next item in docs/plan.md.
-4. Look for a change left in flight. Run `git branch --list` and `git ls-remote origin 'refs/heads/*'`. For each branch but main, run `gh pr view <branch> --json state,url`. If a brief in docs/briefs/ names an unfinished local branch, resume it from that brief and its notes file. Start no new change then. A branch that is only on origin may be a teammate's: report an unfinished one, and resume it only when asked. Leave any other local branch alone.
+4. Look for a change left in flight. Run `git branch --list` and `git ls-remote origin 'refs/heads/*'`. For each branch that a brief in docs/briefs/ names, run `gh pr view <branch> --json state,url`. If one is local and unfinished, and its last commit has your git `user.name` as author, resume it from its brief and notes file. Start no new change then. Any other unfinished one may be a teammate's: report it, and resume it only when asked. Leave a branch that no brief names alone.
 
 ## The flow of one change
 
