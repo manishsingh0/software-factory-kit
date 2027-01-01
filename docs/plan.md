@@ -19,6 +19,14 @@ Class: setup. No spec.
 7. The builder makes CI run `scripts/check` for real, so the project check no longer reports "skipped".
 8. The change gets a brief, a test-first build, a review and a pressure test, like any other.
 
+In a repo that had code before the kit, these replace steps 1 and 2:
+
+1. The lead keeps the stack. It lists the tests and checks the repo has.
+2. It runs them before any change, and shows the owner each test that already fails. Some fail only in the sandbox, which blocks `.env` files, local ports and other hosts. It says which.
+3. The owner approves as D1: the checks to connect, what happens to each failing test, and the coverage floor. The floor starts at the measured figure, and the owner sets it in docs/project.md, section 7.
+
+Step 4 then connects what the repo has, and adds only what is missing.
+
 Done when: `scripts/check` exits 0 on a fresh clone, and CI runs it on the bootstrap pull request.
 
 ### 2. First feature spec

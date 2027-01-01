@@ -75,11 +75,56 @@ Steps:
 1. Create your repository from the template, or use GitHub's "Use this template" button:
    `gh repo create <your-repo> --template manishsingh0/software-factory-kit --private --clone`
 2. `cd <your-repo> && sh scripts/setup.sh`. It switches on the git hooks and checks your tools.
-3. Fill in [docs/project.md](docs/project.md) and replace the title of this README. Keep the folder map's links: the kit's own tests check the ones to the git hooks, rulesets and `scripts/protect-main.sh`. Commit and push both: `git add -A && git commit -m "Describe the project" && git push`.
+3. Fill in [docs/project.md](docs/project.md) and replace the title of this README. Commit and push both: `git add -A && git commit -m "Describe the project" && git push`.
 4. Keep [LICENSE](LICENSE): it holds the kit's copyright and permission notice. If you want your own code under another licence, put that in a separate file.
 5. Start the lead: `claude --agent lead`. Use one session per change.
 6. Send a first message like this: "Run plan item 1, bootstrap, for a [one-line description of your app]."
 7. Optional: `sh scripts/protect-main.sh` adds GitHub rulesets to main. See [Safety layers](docs/how-it-works.md#safety-layers).
+
+### Add the kit to a repo that has code
+
+Use these steps in place of steps 1 to 6.
+
+1. Check three things first:
+   - The default branch is `main`, the one name the kit uses. If yours has another name, rename it on GitHub and in your clone.
+   - The lead saves its notes straight to `main`, often. So GitHub must let each person push there, and allow merge commits. If a push to `main` publishes your project, make publishing skip Markdown-only changes, or accept it.
+   - `gitleaks git --redact -v .` finds no secret, because CI scans the whole history. Replace each real secret at its source. Then list the fingerprint gitleaks prints in `.gitleaksignore`.
+2. Commit and push your work. Run `git switch main` and `git pull`, then switch to a new branch. In the repo's top folder, copy the kit's files in. This replaces no file of yours, and lists each one it kept:
+
+   ```sh
+   kit=$(mktemp -d) &&
+   git clone --depth 1 https://github.com/manishsingh0/software-factory-kit.git "$kit" &&
+   git -C "$kit" ls-files -- ':!README.md' ':!LICENSE' | while IFS= read -r f; do
+     if [ -e "$f" ] || [ -L "$f" ]; then echo "kept yours: $f"
+     else mkdir -p "$(dirname "$f")" && cp -p "$kit/$f" "$f"; fi
+   done &&
+   cp "$kit/LICENSE" LICENSE-software-factory-kit
+   ```
+
+3. Settle each file it kept. `echo "$kit"` prints the folder that holds the kit's version.
+
+   | File | What to do |
+   |---|---|
+   | AGENTS.md | Put the kit's text first, and yours below it |
+   | CLAUDE.md | Add the line `@AGENTS.md` at the top |
+   | .gitignore | Add the kit's blocks for secrets, Claude Code local files and `.review/`. Remove any line that hides a kit file, such as `.claude/` |
+   | .env.example, .gitattributes | Keep yours |
+   | .claude/settings.json | Use the kit's. Its tests check the allowed commands and hosts |
+   | Any other file | Rename yours, update what calls it, and copy the kit's in |
+
+4. Note the checks that Husky, or any other tool that installs git hooks, runs. Then remove the tool: it can switch off the kit's hooks, the secret scan included. Bootstrap moves its checks into `scripts/check-fast`.
+5. Leave the kit's files out of your own test runner, linter, formatter and published docs site. Vitest, for example, picks up `tests/kit/` and fails.
+6. Run `sh scripts/setup.sh` and fill in [docs/project.md](docs/project.md). Commit, push the branch and merge it with a pull request. Then run `git switch main` and `git pull`.
+7. Start the lead with `claude --agent lead`, and send: "Run plan item 1, bootstrap. This repo already has code." Add the checks you noted in step 4.
+
+### Work as a team
+
+The kit suits two or three people who trust each other. Each works in their own clone, with their own lead.
+
+1. Each person runs `sh scripts/setup.sh` once in their clone.
+2. In docs/project.md, section 9, write that the project has a team, and name one owner by their git `user.name`. Only the owner approves specs and makes Tier 1 decisions.
+
+One risk stays: a person who skips `sh scripts/setup.sh` can push code straight to `main`, and CI checks it only afterwards. `scripts/protect-main.sh` stops that for everyone but repository admins. It also stops a non-admin's lead from saving its notes.
 
 ## Folder map
 
