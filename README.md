@@ -115,7 +115,7 @@ Use these steps in place of steps 1 to 6.
 4. Note the checks that Husky, or any other tool that installs git hooks, runs. Then remove the tool: it can switch off the kit's hooks, the secret scan included. Bootstrap moves its checks into `scripts/check-fast`.
 5. Leave the kit's files out of your own test runner, linter, formatter and published docs site. Vitest, for example, picks up `tests/kit/` and fails.
 6. Run `sh scripts/setup.sh` and fill in [docs/project.md](docs/project.md). Commit, push the branch and merge it with a pull request. Then run `git switch main` and `git pull`.
-7. Start the lead with `claude --agent lead`, and send: "Run plan item 1, bootstrap. This repo already has code."
+7. Start the lead with `claude --agent lead`, and send: "Run plan item 1, bootstrap. This repo already has code." Add the checks you noted in step 4.
 
 ### Work as a team
 
