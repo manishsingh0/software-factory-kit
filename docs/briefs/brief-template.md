@@ -6,7 +6,7 @@ The lead copies this file to docs/briefs/<plan item>-<short name>.md for each pi
 
 - Change class: setup, look-only, defect or behaviour change.
 - Plan item: its number and name in docs/plan.md.
-- Spec: its path and version, from docs/specs/README.md. A setup change writes "none: setup change". A look-only change names the spec it will be recorded in.
+- Spec: its path and version, from docs/specs/README.md. A setup change writes "none: setup change". A look-only change names the spec it will be recorded in, or "none: no spec yet".
 - Sections to read: the spec sections the builder reads.
 - Mockup: the path of each mockup for the screens this brief builds or changes, or "none". A new mockup also goes in the write set. List each built look-only change to these screens that the spec does not record yet.
 - Branch: the branch name.
